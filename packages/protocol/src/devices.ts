@@ -93,7 +93,7 @@ export function validateSource(v: unknown, allowBrowser = false): SourceSpec {
       return { kind: 'serial', path, baud, deviceId };
     }
     case 'demo': {
-      if (v.model !== 'dsp206' && v.model !== 'dsp408') throw new Error('modèle inconnu');
+      if (v.model !== 'dsp204' && v.model !== 'dsp206' && v.model !== 'dsp408') throw new Error('modèle inconnu');
       return { kind: 'demo', model: v.model, deviceId };
     }
     case 'webhid': if (allowBrowser) return { kind: 'webhid', name: v.name ? String(v.name) : undefined, serial: v.serial ? String(v.serial) : undefined, deviceId }; break;

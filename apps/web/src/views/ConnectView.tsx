@@ -375,7 +375,7 @@ function AddDemo({ onAdd, name }: AddProps): React.JSX.Element {
   return (
     <div className="form add-form">
       <p className="small">{t('Un DSP simulé, qui se comporte comme le vrai (mêmes réglages, mêmes réponses, vumètres animés) : idéal pour découvrir t.racks Studio ou préparer un preset sans le matériel.')}</p>
-      <div><Segmented label={t('Modèle')} value={model} onChange={setModel} options={[{ value: 'dsp206', label: t('DSP 206 (2 × 6)') }, { value: 'dsp408', label: t('DSP 408 (4 × 8)') }]} /></div>
+      <div><Segmented label={t('Modèle')} value={model} onChange={setModel} options={[{ value: 'dsp204', label: t('DSP 204 (2 × 4)') }, { value: 'dsp206', label: t('DSP 206 (2 × 6)') }, { value: 'dsp408', label: t('DSP 408 (4 × 8)') }]} /></div>
       {name}
       <div className="row"><Button kind="primary" icon="plus" onClick={() => onAdd({ kind: 'demo', model })}>{tx('Ajouter un {0} de démonstration', MODELS[model].name)}</Button></div>
     </div>
@@ -412,7 +412,7 @@ function AddInBrowser({ backend }: { backend: Backend }): React.JSX.Element {
           <h3><Icon name="demo" size={18} />{' '}{t('Démo')}</h3>
           <p className="small muted">{t('Un DSP simulé dans le navigateur, sans matériel.')}</p>
           <div className="row">
-            <Segmented label={t('Modèle')} value={model} onChange={setModel} options={[{ value: 'dsp206', label: '206' }, { value: 'dsp408', label: '408' }]} />
+            <Segmented label={t('Modèle')} value={model} onChange={setModel} options={[{ value: 'dsp204', label: '204' }, { value: 'dsp206', label: '206' }, { value: 'dsp408', label: '408' }]} />
             <Button kind="primary" icon="plus" onClick={async () => added(await run(t('Ajout'), () => backend.addDevice({ kind: 'demo', model, deviceId })))}>{t('Ajouter')}</Button>
           </div>
         </div>

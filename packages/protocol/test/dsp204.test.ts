@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { CMD, cmd, REPLY_PAGE } from '../src/commands.ts';
 import { encodeFrame, FrameParser, type Frame } from '../src/frame.ts';
 import { serializeConfig } from '../src/config.ts';
+import { describeSource, validateSource } from '../src/devices.ts';
 import { decodeMeters } from '../src/meters.ts';
 import { MODELS, modelFromVersion } from '../src/models.ts';
 import { DeviceProxy } from '../src/proxy.ts';
@@ -17,6 +18,14 @@ describe('DSP204 guarded first-stage support', () => {
     });
     expect(modelFromVersion('DSP204 V0104P')?.id).toBe('dsp204');
     expect(modelFromVersion('DSP204 V0104')?.id).toBe('dsp204');
+  });
+
+  it('can be rehearsed as a bounded read-only demo device', () => {
+    const source = validateSource({ kind: 'demo', model: 'dsp204', deviceId: 2 });
+    expect(source).toEqual({ kind: 'demo', model: 'dsp204', deviceId: 2 });
+    expect(describeSource(source)).toBe('Démo DSP 204 · ID 2');
+    expect(MODELS.dsp204.control).toBe('read-only');
+    expect(() => validateSource({ kind: 'demo', model: 'dsp205' })).toThrow(/modèle inconnu/);
   });
 
   it('connects, reads the live configuration and meters, and never reads EEPROM', async () => {

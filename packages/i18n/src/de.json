@@ -471,6 +471,7 @@
  "Le DSP parle à 115200 bauds, 8 bits, sans parité. En RS-485, plusieurs DSP peuvent partager la ligne : donnez à chacun un ID différent (écran Appareil > Réseau).": "Der DSP arbeitet mit 115200 Baud, 8 Bit, ohne Parität. Bei RS-485 können sich mehrere DSPs die Leitung teilen: Geben Sie jedem eine andere ID (Ansicht Gerät > Netzwerk).",
  "Un DSP simulé, qui se comporte comme le vrai (mêmes réglages, mêmes réponses, vumètres animés) : idéal pour découvrir t.racks Studio ou préparer un preset sans le matériel.": "Ein simulierter DSP, der sich wie der echte verhält (gleiche Einstellungen, gleiche Antworten, animierte Pegelanzeigen): ideal, um t.racks Studio kennenzulernen oder ein Preset ohne Hardware vorzubereiten.",
  "Modèle": "Modell",
+ "DSP 204 (2 × 4)": "DSP 204 (2 × 4)",
  "DSP 206 (2 × 6)": "DSP 206 (2 × 6)",
  "DSP 408 (4 × 8)": "DSP 408 (4 × 8)",
  "Ajouter un {0} de démonstration": "Demo-{0} hinzufügen",
