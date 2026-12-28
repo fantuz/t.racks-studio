@@ -156,6 +156,8 @@ export class BridgeBackend implements Backend {
     const h = await this.req<{ role: Role; devices: DeviceInfo[] }>({ t: 'hello', pin, name: this.name });
     this.pin = pin;
     this.role = h.role;
+    this.devices = h.devices;
+    this.em.emit('devices', this.devices);
     this.em.emit('status', this.status);
     return h.role;
   }

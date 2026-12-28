@@ -142,7 +142,7 @@ Le pont reconnecte au démarrage les appareils en mode proxy qui étaient connec
 
 | Fichier | Rôle |
 | --- | --- |
-| `main.ts` | ligne de commande, appareils mémorisés (`<data>/bridge.json`, avec leur mode proxy et leur état trouvé), reconnexion au démarrage des appareils en mode proxy |
+| `main.ts` | ligne de commande, appareils mémorisés (`<data>/bridge.json`, avec identifiant public aléatoire stable, mode proxy et état trouvé), reconnexion au démarrage des appareils en mode proxy |
 | `net.ts` | adresses de l’ordinateur sur le réseau local, affichées au démarrage et mises dans le QR code |
 | `transports.ts` | TCP, USB HID (`node-hid`, optionnel), série (`serialport`, optionnel), DSP virtuel |
 | `hub.ts` | une session par appareil, reconnexion automatique (2 s, puis jusqu’à 30 s entre deux essais) |
@@ -171,10 +171,18 @@ Sécurité :
 - la démo publique en conteneur est la seule exception d’écoute générique : Host et Origin doivent
   y être identiques, et le bac à sable masque puis refuse tout ancien appareil LAN physique, USB ou
   série ; seuls les émulateurs sur l’adresse de bouclage et les DSP synthétiques restent accessibles ;
+  chaque processus pont reçoit en outre une capacité aléatoire de 256 bits, consommable une seule
+  fois avec un marqueur privé lié à son dossier de données recréé ; `--sandbox` seul ne l’accorde pas ;
 - l’état HTTP public est expurgé ; les trames brutes, chemins de ports et données de bibliothèque
   sont réservés à l’administrateur ;
 - les instantanés d’un lecteur ou opérateur ne contiennent que l’identifiant et l’adresse IP du
   système, jamais sa mémoire brute ni les champs susceptibles de contenir des mots de passe ;
+- chaque appareil a un identifiant public aléatoire stable ; la clé dérivée du transport reste dans
+  le serveur et les chemins USB/série, libellés qui les reprennent et erreurs brutes sont expurgés
+  pour les lecteurs et opérateurs ; les anciennes préférences navigateur qui contiennent une clé de
+  transport sont supprimées ;
+- une requête anonyme ne remet pas à zéro le compteur de codes erronés ; seul un code opérateur ou
+  administrateur valide, ou l’expiration explicite du verrouillage, le fait ;
 - `--read-only` interdit toute modification, même à l’administrateur, et les modèles déclarés en
   lecture seule refusent toujours les commandes d’écriture ; le gain automatique, le relais proxy
   et l’enregistrement de l’état du pont sont suspendus pendant cette exécution ; la lecture de tous

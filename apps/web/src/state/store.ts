@@ -60,19 +60,22 @@ export interface AppState {
 
 const PREFS_KEY = 'dsp-studio.prefs';
 const defaults: Prefs = { theme: 'auto', bridgeUrl: '', clientName: '', lastDevice: '', hints: true, expert: false, seen: [], lang: '' };
+const safeLastDevice = (value: unknown): string => (
+  typeof value === 'string' && /^device_[A-Za-z0-9_-]{22}$/.test(value) ? value : ''
+);
 function loadPrefs(): Prefs {
   try {
     const raw = JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<Prefs> & { pin?: unknown };
     const { pin: _legacyPin, ...safe } = raw;
-    const prefs = { ...defaults, ...safe };
-    if ('pin' in raw) savePrefs(prefs); // erase credentials left by older versions
+    const prefs = { ...defaults, ...safe, lastDevice: safeLastDevice(safe.lastDevice) };
+    if ('pin' in raw || prefs.lastDevice !== safe.lastDevice) savePrefs(prefs); // erase credentials and transport-derived legacy keys
     return prefs;
   } catch { return { ...defaults }; }
 }
 function savePrefs(p: Prefs): void {
   try {
     const { pin: _pin, ...safe } = p as Prefs & { pin?: unknown };
-    localStorage.setItem(PREFS_KEY, JSON.stringify(safe));
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ ...safe, lastDevice: safeLastDevice(safe.lastDevice) }));
   } catch { /* private mode */ }
 }
 
@@ -104,7 +107,7 @@ export function useApp<T>(sel: (s: AppState) => T): T {
 }
 
 export function setPrefs(p: Partial<Prefs>): void {
-  const prefs = { ...state.prefs, ...p };
+  const prefs = { ...state.prefs, ...p, ...(p.lastDevice !== undefined ? { lastDevice: safeLastDevice(p.lastDevice) } : {}) };
   savePrefs(prefs);
   setState({ prefs });
 }

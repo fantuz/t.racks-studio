@@ -37,7 +37,7 @@ Depuis un téléphone ou un autre ordinateur du même réseau :
 
 1. ouvrir l’URL HTTPS exacte et vérifier le certificat avant de continuer ;
 2. sans code, confirmer le rôle lecteur et l’absence de chemin USB, mémoire système brute et mots de
-   passe ;
+   passe ; l’identifiant navigateur doit être opaque et stable, jamais dérivé du chemin USB ;
 3. entrer le code administrateur seulement en mémoire vive, connecter le DSP mémorisé et confirmer
    `DSP 204 V0104P` ainsi que le bandeau **Lecture seule** ;
 4. relever le preset actif, les emplacements occupés, les noms, les 15 pages bornées, l’état de

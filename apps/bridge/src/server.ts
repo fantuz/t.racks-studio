@@ -11,7 +11,7 @@ import { extname, join, normalize, resolve, sep } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { t } from '@dsp-studio/i18n';
 import {
-  callSession, canApply, canCall, DSP_TCP_PORT, sourceKey, validateAction, validateSource, type Action, type FoundModule, type Role, type SessionSnapshot, type SourceSpec,
+  callSession, canApply, canCall, describeSource, DSP_TCP_PORT, sourceKey, validateAction, validateSource, type Action, type FoundModule, type Role, type SessionSnapshot, type SourceSpec,
 } from '@dsp-studio/protocol';
 import { discover, probeIds } from './discovery.ts';
 import { Hub, type DeviceInfo } from './hub.ts';
@@ -39,6 +39,16 @@ export interface Sandbox {
   /** devices are disconnected once no screen has been open for this long, so the emulators rest */
   idleDisconnectMs: number;
 }
+
+const PUBLIC_SANDBOX = Symbol('public sandbox capability');
+export interface PublicSandboxCapability { readonly [PUBLIC_SANDBOX]: true }
+/** Issued only after main.ts consumes a valid one-use demo marker. */
+export function publicSandboxCapability(): PublicSandboxCapability {
+  return Object.freeze({ [PUBLIC_SANDBOX]: true }) as PublicSandboxCapability;
+}
+const isPublicSandbox = (value: unknown): value is PublicSandboxCapability => (
+  !!value && typeof value === 'object' && (value as { [PUBLIC_SANDBOX]?: unknown })[PUBLIC_SANDBOX] === true
+);
 
 /** The sandbox of a bridge whose remembered devices are `devices`. */
 export function sandboxOf(devices: { spec: SourceSpec; label?: string }[]): Sandbox {
@@ -71,6 +81,8 @@ export interface ServerOptions {
   allowOrigins?: string[];
   /** demo instance open to anyone: see Sandbox */
   sandbox?: Sandbox;
+  /** one-use capability validated against the demo run directory by main.ts */
+  publicSandbox?: PublicSandboxCapability;
   /** reject every persistent or device-changing operation, even for administrators */
   readOnly?: boolean;
   onDevicesChanged?: () => void;
@@ -167,15 +179,17 @@ const credentialMatches = (value: unknown, stored: StoredCredential | null): Pro
 };
 
 export function startServer(o: ServerOptions): Promise<http.Server | https.Server> {
-  if (isWildcardHost(o.host) && !o.sandbox) throw new Error('adresse d’écoute générique interdite');
+  const publicSandbox = isPublicSandbox(o.publicSandbox) && !!o.sandbox;
+  if (o.publicSandbox && !publicSandbox) throw new Error('capacité de démonstration publique invalide');
+  if (isWildcardHost(o.host) && !publicSandbox) throw new Error('adresse d’écoute générique interdite');
   for (const origin of o.allowOrigins ?? []) {
     const parsed = exactHttpOrigin(origin);
     if (!parsed) throw new Error(t('origine autorisée invalide : {0}', origin));
-    if (!isLoopbackHost(o.host) && !o.sandbox && parsed.protocol !== 'https:') {
+    if (!isLoopbackHost(o.host) && !publicSandbox && parsed.protocol !== 'https:') {
       throw new Error(t('une écoute réseau HTTPS n’accepte que des origines HTTPS'));
     }
   }
-  if (!isLoopbackHost(o.host) && !o.sandbox) {
+  if (!isLoopbackHost(o.host) && !publicSandbox) {
     const strong = (p: string | undefined): boolean => !!p && /^[\x21-\x7e]{12,128}$/.test(p);
     if (!o.tls) throw new Error('TLS requis pour une écoute réseau');
     if (!strong(o.pins?.admin) || !strong(o.pins?.operator) || o.pins?.admin === o.pins?.operator) {
@@ -210,13 +224,30 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(msg));
   };
   const infoFor = (c: Client, info: DeviceInfo): DeviceInfo => {
-    if (c.role === 'admin') return info;
+    const device = o.hub.get(info.key);
+    const key = device?.publicId ?? 'device_unavailable';
+    if (c.role === 'admin') return { ...info, key };
+    const safeTransportLabel = (fallback: string, path: string | undefined): string => {
+      if (!path) return info.label === describeSource(info.spec) ? fallback : info.label;
+      const normalized = path.replace(/\\/g, '/');
+      const basename = normalized.split('/').filter(Boolean).at(-1) ?? '';
+      const label = info.label.toLowerCase();
+      const leaks = [path, normalized, basename]
+        .filter((part) => part.length >= 2)
+        .some((part) => label.includes(part.toLowerCase()));
+      return info.label === describeSource(info.spec) || leaks ? fallback : info.label;
+    };
     if (info.spec.kind === 'usb') {
       const { path: _path, ...spec } = info.spec;
-      return { ...info, spec };
+      return { ...info, key, label: safeTransportLabel('USB', info.spec.path), error: info.error ? 'liaison indisponible' : null, spec };
     }
-    if (info.spec.kind === 'serial') return { ...info, spec: { ...info.spec, path: '[redacted]' } };
-    return info;
+    if (info.spec.kind === 'serial') {
+      return {
+        ...info, key, label: safeTransportLabel('Série', info.spec.path), error: info.error ? 'liaison indisponible' : null,
+        spec: { ...info.spec, path: '[redacted]' },
+      };
+    }
+    return { ...info, key, error: info.error ? 'liaison indisponible' : null };
   };
   const allowedInSandbox = (spec: SourceSpec): boolean => {
     if (!sb || spec.kind === 'demo') return true;
@@ -237,9 +268,11 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     // Explicit allowlist: raw contains both four-character passwords and any future system secrets.
     return { ...snap, system: { deviceId, ip: [...ip] } };
   };
-  const toSubs = (key: string, msg: unknown, filter?: (c: Client) => boolean): void => {
-    const text = JSON.stringify(msg);
-    for (const c of clients.values()) if (c.subs.has(key) && (!filter || filter(c)) && c.ws.readyState === c.ws.OPEN) c.ws.send(text);
+  const publicKey = (key: string): string => o.hub.get(key)?.publicId ?? 'device_unavailable';
+  const toSubs = (key: string, msg: Record<string, unknown>, filter?: (c: Client) => boolean): void => {
+    for (const c of clients.values()) if (c.subs.has(key) && (!filter || filter(c))) {
+      send(c, { ...msg, key: publicKey(key) });
+    }
   };
 
   // ----------------------------------------------------------------- hub events -> clients
@@ -252,7 +285,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       st.timer = null; st.last = Date.now();
       if (st.pending) {
         for (const c of clients.values()) if (c.subs.has(key)) {
-          send(c, { t: 'snapshot', key, snap: snapshotFor(c, st.pending) });
+          send(c, { t: 'snapshot', key: publicKey(key), snap: snapshotFor(c, st.pending) });
         }
       }
       st.pending = null;
@@ -264,19 +297,19 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   o.hub.on('snapshot', (key: string, snap: SessionSnapshot) => pushSnapshot(key, snap));
   o.hub.on('action', (key: string, a: { action: Action; channels: number[] }) => {
     const from = origin.get(key);
-    toSubs(key, { t: 'action', key, action: a.action, origin: from?.client ?? 0, seq: from?.seq ?? 0 });
+    toSubs(key, { t: 'action', action: a.action, origin: from?.client ?? 0, seq: from?.seq ?? 0 });
   });
-  o.hub.on('meters', (key: string, m: { db: number[]; status: number }) => toSubs(key, { t: 'meters', key, db: m.db.map((v) => Math.round(v * 10) / 10), status: m.status }));
+  o.hub.on('meters', (key: string, m: { db: number[]; status: number }) => toSubs(key, { t: 'meters', db: m.db.map((v) => Math.round(v * 10) / 10), status: m.status }));
   o.hub.on('frame', (key: string, f: { dir: string; hex: string; t: number }) => toSubs(
     key,
-    { t: 'frame', key, dir: f.dir, hex: f.hex, at: f.t },
+    { t: 'frame', dir: f.dir, hex: f.hex, at: f.t },
     (c) => c.role === 'admin' && c.debug.has(key),
   ));
-  o.levelers?.on('state', (key: string, state: unknown) => toSubs(key, { t: 'leveler', key, state }));
+  o.levelers?.on('state', (key: string, state: unknown) => toSubs(key, { t: 'leveler', state }));
   o.hub.on('proxy', (key: string, state: unknown) => {
-    for (const c of clients.values()) if (c.subs.has(key)) send(c, { t: 'proxy', key, state: proxyFor(c, state) });
+    for (const c of clients.values()) if (c.subs.has(key)) send(c, { t: 'proxy', key: publicKey(key), state: proxyFor(c, state) });
   });
-  o.hub.on('external', (key: string, change: unknown) => toSubs(key, { t: 'external', key, change }));
+  o.hub.on('external', (key: string, change: unknown) => toSubs(key, { t: 'external', change }));
   o.hub.on('devices', (list) => {
     for (const c of clients.values()) send(c, { t: 'devices', list: devicesFor(c, list) });
     if (!o.readOnly) o.onDevicesChanged?.();
@@ -288,6 +321,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   const checkPin = async (c: Client, ip: string, pin: unknown): Promise<Role> => {
     const f = failures.get(ip);
     if (f && f.until > Date.now()) throw new Error('trop de codes erronés, réessayez dans une minute');
+    if (f && f.until > 0) failures.delete(ip); // deliberate expiry, not an anonymous hello
     const role = await roleOf(pin);
     const pinGiven = pin !== undefined && pin !== null && pin !== '';
     if (pinGiven && role === 'viewer') {
@@ -296,7 +330,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       if (n >= 5) log(`trop de codes erronés depuis ${ip}`);
       throw new Error('code incorrect');
     }
-    failures.delete(ip);
+    if (role !== 'viewer') failures.delete(ip);
     c.role = role;
     return role;
   };
@@ -310,16 +344,18 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     if (operator) return 'operator';
     return 'viewer';
   };
-  const deviceOf = (key: unknown) => {
-    const d = o.hub.get(String(key));
+  const deviceOf = (c: Client, key: unknown) => {
+    const value = String(key);
+    const d = [...o.hub.devices.values()].find((candidate) => candidate.publicId === value)
+      ?? (c.role === 'admin' ? o.hub.get(value) : undefined);
     if (!d) throw new Error('appareil inconnu');
     if (!allowedInSandbox(d.spec)) {
       throw new Error('instance de démonstration : appareil physique indisponible');
     }
     return d;
   };
-  const sessionOf = (key: unknown) => {
-    const s = deviceOf(key).session;
+  const sessionOf = (c: Client, key: unknown) => {
+    const s = deviceOf(c, key).session;
     if (!s) throw new Error("l'appareil n'est pas connecté");
     return s;
   };
@@ -380,7 +416,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
         if (oldRole === 'admin' && c.role !== 'admin') {
           for (const key of c.subs) {
             const snap = o.hub.get(key)?.snapshot() ?? null;
-            if (snap) send(c, { t: 'snapshot', key, snap: snapshotFor(c, snap) });
+            if (snap) send(c, { t: 'snapshot', key: publicKey(key), snap: snapshotFor(c, snap) });
           }
       }
         c.name = String(m.name ?? '').slice(0, 40);
@@ -399,27 +435,27 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
         const d = o.hub.add(spec, typeof m.label === 'string' ? m.label.slice(0, 60) : undefined);
         // proxy mode asked for a real DSP (not on a demo instance)
         if (m.proxy === true && !sb && spec.kind !== 'demo' && !d.proxy.on) d.proxy.set(true);
-        return d.info();
+        return infoFor(c, d.info());
       }
       case 'remove': {
         needAdmin(c);
         if (o.readOnly) immutable();
-        const d = deviceOf(m.key);
+        const d = deviceOf(c, m.key);
         await o.hub.remove(d.key);
         return true;
       }
       case 'rename': {
         needAdmin(c);
         if (o.readOnly) immutable();
-        const d = deviceOf(m.key); d.label = String(m.label).slice(0, 60) || d.label;
+        const d = deviceOf(c, m.key); d.label = String(m.label).slice(0, 60) || d.label;
         o.hub.emit('devices', o.hub.list());
         return true;
       }
-      case 'connect': needOperator(c); o.hub.connect(String(deviceOf(m.key).key)); return true;
-      case 'disconnect': needOperator(c); await o.hub.disconnect(String(deviceOf(m.key).key)); return true;
+      case 'connect': needOperator(c); o.hub.connect(deviceOf(c, m.key).key); return true;
+      case 'disconnect': needOperator(c); await o.hub.disconnect(deviceOf(c, m.key).key); return true;
       case 'subscribe': {
-        const key = String(m.key);
-        const d = deviceOf(key);
+        const d = deviceOf(c, m.key);
+        const key = d.key;
         if (m.debug) needAdmin(c);
         c.subs.add(key);
         if (m.debug) c.debug.add(key); else c.debug.delete(key);
@@ -428,30 +464,35 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
           proxy: proxyFor(c, d.proxy.state()),
         };
       }
-      case 'unsubscribe': c.subs.delete(String(m.key)); c.debug.delete(String(m.key)); return true;
+      case 'unsubscribe': {
+        const key = deviceOf(c, m.key).key;
+        c.subs.delete(key); c.debug.delete(key); return true;
+      }
       case 'action': {
-        const s = sessionOf(m.key);
+        const d = deviceOf(c, m.key);
+        const s = d.session;
+        if (!s) throw new Error("l'appareil n'est pas connecté");
         requireWritable(s);
         if (!s.snap.model) throw new Error("l'appareil n'est pas prêt");
         const a = validateAction(s.snap.model, m.action);
         if (!canApply(c.role, a)) throw new Error('action non autorisée pour ce rôle');
         if (s.snap.status === 'locked') throw new Error("l'appareil est verrouillé");
-        origin.set(String(m.key), { client: c.id, seq: Number(m.seq) || 0 });
+        origin.set(d.key, { client: c.id, seq: Number(m.seq) || 0 });
         let p: Promise<void>;
-        try { p = s.apply(a); } finally { origin.delete(String(m.key)); }
+        try { p = s.apply(a); } finally { origin.delete(d.key); }
         await p;
         return true;
       }
       case 'call': {
         const method = String(m.method);
-        const s = sessionOf(m.key);
+        const s = sessionOf(c, m.key);
         if ((o.readOnly || s.model?.control === 'read-only') && !readOnlyCalls.has(method)) immutable();
         if (!canCall(c.role, method)) throw new Error('action non autorisée pour ce rôle');
         return await callSession(s, method, Array.isArray(m.args) ? m.args : []);
       }
       case 'leveler': {
         // automatic gain: anyone sees it, an operator switches it on and off or pauses it, the admin sets it up
-        const d = deviceOf(m.key);
+        const d = deviceOf(c, m.key);
         const lv = o.levelers?.get(String(d.key));
         if (!lv) throw new Error('requête inconnue');
         if (o.readOnly && m.op !== 'state' && m.op !== 'history') immutable();
@@ -471,7 +512,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       }
       case 'proxy': {
         // proxy mode: anyone sees it, an operator reads the device again, the admin sets it up and goes back
-        const d = deviceOf(m.key);
+        const d = deviceOf(c, m.key);
         switch (m.op) {
           case 'state': return d.proxy.state();
           case 'set':
@@ -530,7 +571,9 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       return;
     }
     if (!webRoot) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); res.end(t('interface web non compilée (npm run build)')); return; }
-    let p = normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, '');
+    let p: string;
+    try { p = normalize(decodeURIComponent(url.pathname)).replace(/^([/\\])+/, ''); }
+    catch { res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }); res.end('adresse invalide'); return; }
     let file = join(webRoot, p);
     if (!file.startsWith(webRoot + sep) && file !== webRoot) { res.writeHead(403); res.end(); return; }
     try {
@@ -560,7 +603,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   const wss = new WebSocketServer({
     server, path: '/ws', maxPayload: 4 * 1024 * 1024,
     verifyClient: (info: { origin: string; req: http.IncomingMessage }) => {
-      const networkSandbox = !!sb && !isLoopbackHost(o.host);
+      const networkSandbox = publicSandbox && !isLoopbackHost(o.host);
       const ok = networkSandbox
         ? sameOriginHost(info.req.headers.host, info.origin || undefined, o.tls ? 'https:' : 'http:')
         : hostAllowed(info.req.headers.host, ownHosts()) && originAllowed(

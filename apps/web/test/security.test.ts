@@ -43,4 +43,21 @@ describe('web access-code storage', () => {
     expect(login).toHaveBeenCalledWith('memory-only-secret');
     expect(storage.getItem('dsp-studio.prefs') ?? '').not.toContain('memory-only-secret');
   });
+
+  it('migrates transport-derived lastDevice keys and persists only opaque bridge IDs', async () => {
+    const raw = 'usb:\\\\?\\hid#private-path:1';
+    storage.setItem('dsp-studio.prefs', JSON.stringify({ lastDevice: raw }));
+    const store = await import('../src/state/store.ts');
+    expect(store.getState().prefs.lastDevice).toBe('');
+    expect(storage.getItem('dsp-studio.prefs') ?? '').not.toContain('private-path');
+
+    const opaque = 'device_AbCdEfGhIjKlMnOpQrStUv';
+    store.setPrefs({ lastDevice: opaque });
+    expect(store.getState().prefs.lastDevice).toBe(opaque);
+    expect(JSON.parse(storage.getItem('dsp-studio.prefs') ?? '{}')).toMatchObject({ lastDevice: opaque });
+
+    store.setPrefs({ lastDevice: 'serial:COM99:1' });
+    expect(store.getState().prefs.lastDevice).toBe('');
+    expect(storage.getItem('dsp-studio.prefs') ?? '').not.toContain('COM99');
+  });
 });

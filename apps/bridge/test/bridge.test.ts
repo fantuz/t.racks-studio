@@ -1,7 +1,7 @@
 // End-to-end tests of the bridge: real HTTP / WebSocket server, demo devices, several clients.
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { access, chmod, copyFile, mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -9,8 +9,11 @@ import WebSocket from 'ws';
 import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState, type SourceSpec } from '@dsp-studio/protocol';
 import { Hub, type DeviceInfo } from '../src/hub.ts';
 import { Library } from '../src/library.ts';
-import { hostAllowed, isLoopbackHost, originAllowed, sameOriginHost, sandboxOf, startServer } from '../src/server.ts';
-import { listenerFailureMessage, loadSaved, parseArgs } from '../src/main.ts';
+import { hostAllowed, isLoopbackHost, originAllowed, publicSandboxCapability, sameOriginHost, sandboxOf, startServer } from '../src/server.ts';
+import {
+  consumePublicSandbox, listenerFailureMessage, loadSaved, parseArgs, PUBLIC_SANDBOX_MARKER,
+} from '../src/main.ts';
+import { bridgeChildEnv, createPublicSandboxGrant, sanitizedChildEnv } from '../../../deploy/demo/demo.ts';
 
 type Msg = Record<string, unknown> & { t: string };
 
@@ -103,6 +106,9 @@ describe('bridge server (open access)', () => {
     expect(await deep.text()).toContain('t.racks Studio');
     const trav = await fetch(`${base}/..%2f..%2fpackage.json`);
     expect(await trav.text()).not.toContain('"name"');
+    const malformed = await fetch(`${base}/%E0%A4%A`);
+    expect(malformed.status).toBe(400);
+    expect(await (await fetch(`${base}/api/health`)).json()).toMatchObject({ ok: true });
   });
 
   it('greets, lists devices and gives the admin role without PIN', async () => {
@@ -131,8 +137,8 @@ describe('bridge server (open access)', () => {
     expect(r).toMatchObject({ ok: true });
     const echoA = await a.wait((m) => m.t === 'action' && (m.action as { t: string }).t === 'gain');
     const echoB = await b.wait((m) => m.t === 'action' && (m.action as { t: string }).t === 'gain');
-    expect(echoA).toMatchObject({ origin: wa.id, seq: 7, action: { t: 'gain', ch: 0, raw: 250 } });
-    expect(echoB).toMatchObject({ origin: wa.id, seq: 7 });
+    expect(echoA).toMatchObject({ key: hub.get(KEY)!.publicId, origin: wa.id, seq: 7, action: { t: 'gain', ch: 0, raw: 250 } });
+    expect(echoB).toMatchObject({ key: hub.get(KEY)!.publicId, origin: wa.id, seq: 7 });
     expect(hub.get(KEY)!.session!.config!.inputs[0].gain).toBe(250);
     expect(hub.get(KEY)!.sim!.config.inputs[0].gain).toBe(250);
 
@@ -224,6 +230,9 @@ describe('bridge server (PIN roles)', () => {
   let url: string;
   let server: Awaited<ReturnType<typeof startServer>>;
   const KEY = 'demo:dsp408:1';
+  let PUBLIC_KEY = '';
+  const USB_PATH = '\\\\?\\hid#secret';
+  const SERIAL_PATH = 'COM99';
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-'));
@@ -231,9 +240,12 @@ describe('bridge server (PIN roles)', () => {
     await library.init();
     hub = new Hub();
     const d = hub.add({ kind: 'demo', model: 'dsp408' });
+    PUBLIC_KEY = d.publicId;
     d.proxy.reference = { id: 'secret-library-id', name: 'Secret reference', savedAt: new Date(0).toISOString() };
-    hub.add({ kind: 'usb', path: '\\\\?\\hid#secret' }, 'USB secret', false);
-    hub.add({ kind: 'serial', path: 'COM99', baud: 115200 }, 'Serial secret', false);
+    const usb = hub.add({ kind: 'usb', path: USB_PATH }, `Rack ${USB_PATH} main`, false);
+    const serial = hub.add({ kind: 'serial', path: SERIAL_PATH, baud: 115200 }, `Legacy ${SERIAL_PATH} adapter`, false);
+    usb.error = `failed at ${USB_PATH}`;
+    serial.error = `failed at ${SERIAL_PATH}`;
     const pins = { admin: '4321', operator: '1111' };
     const options = { port: 0, host: '127.0.0.1', webDir: null, library, hub, pins, log: () => {} };
     server = await startServer(options);
@@ -256,40 +268,50 @@ describe('bridge server (PIN roles)', () => {
     expect((await v.wait((m) => m.t === 'welcome')).pinRequired).toBe(true);
     const viewerHello = (await v.req({ t: 'hello' })).value as { role: string; devices: DeviceInfo[] };
     expect(viewerHello).toMatchObject({ role: 'viewer' });
-    expect(viewerHello.devices.find((d) => d.label === 'USB secret')?.spec).not.toHaveProperty('path');
-    expect(viewerHello.devices.find((d) => d.label === 'Serial secret')?.spec).toMatchObject({ path: '[redacted]' });
-    const viewerSub = await v.req({ t: 'subscribe', key: KEY });
-    expect(viewerSub).toMatchObject({ ok: true, value: { proxy: { reference: null }, snap: { system: { deviceId: 1 } } } });
+    expect(viewerHello.devices.find((d) => d.spec.kind === 'usb')).toMatchObject({ label: 'USB', error: 'liaison indisponible' });
+    expect(viewerHello.devices.find((d) => d.spec.kind === 'usb')?.spec).not.toHaveProperty('path');
+    expect(viewerHello.devices.find((d) => d.spec.kind === 'serial')).toMatchObject({ label: 'Série', error: 'liaison indisponible', spec: { path: '[redacted]' } });
+    const viewerWire = JSON.stringify(viewerHello);
+    expect(viewerWire).not.toContain(USB_PATH);
+    expect(viewerWire).not.toContain(SERIAL_PATH);
+    expect(viewerWire).not.toContain(KEY);
+    expect(viewerHello.devices.every((d) => /^device_[A-Za-z0-9_-]{22}$/.test(d.key))).toBe(true);
+    expect(await v.req({ t: 'subscribe', key: KEY })).toMatchObject({ ok: false, error: 'appareil inconnu' });
+    const viewerSub = await v.req({ t: 'subscribe', key: PUBLIC_KEY });
+    expect(viewerSub).toMatchObject({ ok: true, value: { info: { key: PUBLIC_KEY }, proxy: { reference: null }, snap: { system: { deviceId: 1 } } } });
     expect((viewerSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('raw');
     expect((viewerSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('lockPassword');
     expect((viewerSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('ptsPassword');
-    expect(await v.req({ t: 'subscribe', key: KEY, debug: true })).toMatchObject({ ok: false, error: 'action réservée à l’administrateur' });
+    expect(await v.req({ t: 'subscribe', key: PUBLIC_KEY, debug: true })).toMatchObject({ ok: false, error: 'action réservée à l’administrateur' });
     expect(await v.req({ t: 'ports' })).toMatchObject({ ok: false, error: 'action réservée à l’administrateur' });
     expect(await v.req({ t: 'library.list' })).toMatchObject({ ok: false, error: 'action réservée à l’administrateur' });
-    expect(await v.req({ t: 'action', key: KEY, action: { t: 'mute', ch: 0, on: true } })).toMatchObject({ ok: false, error: 'action non autorisée pour ce rôle' });
+    expect(await v.req({ t: 'action', key: PUBLIC_KEY, action: { t: 'mute', ch: 0, on: true } })).toMatchObject({ ok: false, error: 'action non autorisée pour ce rôle' });
 
     const o = new TestClient(url);
     await o.open();
     const operatorHello = (await o.req({ t: 'hello', pin: '1111' })).value as { role: string; devices: DeviceInfo[] };
     expect(operatorHello).toMatchObject({ role: 'operator' });
-    expect(operatorHello.devices.find((d) => d.label === 'USB secret')?.spec).not.toHaveProperty('path');
-    expect(operatorHello.devices.find((d) => d.label === 'Serial secret')?.spec).toMatchObject({ path: '[redacted]' });
-    const operatorSub = await o.req({ t: 'subscribe', key: KEY });
-    expect(operatorSub).toMatchObject({ ok: true, value: { proxy: { reference: null } } });
+    expect(JSON.stringify(operatorHello)).not.toContain(USB_PATH);
+    expect(JSON.stringify(operatorHello)).not.toContain(SERIAL_PATH);
+    expect(JSON.stringify(operatorHello)).not.toContain(KEY);
+    expect(await o.req({ t: 'subscribe', key: KEY })).toMatchObject({ ok: false, error: 'appareil inconnu' });
+    const operatorSub = await o.req({ t: 'subscribe', key: PUBLIC_KEY });
+    expect(operatorSub).toMatchObject({ ok: true, value: { info: { key: PUBLIC_KEY }, proxy: { reference: null } } });
     expect((operatorSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('raw');
     expect((operatorSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('lockPassword');
-    expect(await o.req({ t: 'action', key: KEY, action: { t: 'gain', ch: 4, raw: 200 } })).toMatchObject({ ok: true });
-    expect(await o.req({ t: 'action', key: KEY, action: { t: 'phase', ch: 4, inv: true } })).toMatchObject({ ok: false });
-    expect(await o.req({ t: 'call', key: KEY, method: 'loadPreset', args: [0] })).toMatchObject({ ok: true });
-    expect(await o.req({ t: 'call', key: KEY, method: 'factoryReset' })).toMatchObject({ ok: false });
+    expect(await o.req({ t: 'action', key: PUBLIC_KEY, action: { t: 'gain', ch: 4, raw: 200 } })).toMatchObject({ ok: true });
+    expect(await o.req({ t: 'action', key: PUBLIC_KEY, action: { t: 'phase', ch: 4, inv: true } })).toMatchObject({ ok: false });
+    expect(await o.req({ t: 'call', key: PUBLIC_KEY, method: 'loadPreset', args: [0] })).toMatchObject({ ok: true });
+    expect(await o.req({ t: 'call', key: PUBLIC_KEY, method: 'factoryReset' })).toMatchObject({ ok: false });
     expect(await o.req({ t: 'add', spec: { kind: 'demo', model: 'dsp206' } })).toMatchObject({ ok: false });
 
     const a = new TestClient(url);
     await a.open();
     const adminHello = (await a.req({ t: 'hello', pin: '4321' })).value as { role: string; devices: DeviceInfo[] };
     expect(adminHello).toMatchObject({ role: 'admin' });
-    expect(adminHello.devices.find((d) => d.label === 'USB secret')?.spec).toMatchObject({ path: '\\\\?\\hid#secret' });
-    expect(adminHello.devices.find((d) => d.label === 'Serial secret')?.spec).toMatchObject({ path: 'COM99' });
+    expect(adminHello.devices.find((d) => d.spec.kind === 'usb')).toMatchObject({ label: `Rack ${USB_PATH} main`, error: `failed at ${USB_PATH}`, spec: { path: USB_PATH } });
+    expect(adminHello.devices.find((d) => d.spec.kind === 'serial')).toMatchObject({ label: `Legacy ${SERIAL_PATH} adapter`, error: `failed at ${SERIAL_PATH}`, spec: { path: SERIAL_PATH } });
+    expect(adminHello.devices.every((d) => /^device_[A-Za-z0-9_-]{22}$/.test(d.key))).toBe(true);
     const adminSub = await a.req({ t: 'subscribe', key: KEY, debug: true });
     expect(adminSub).toMatchObject({
       ok: true, value: { proxy: { reference: { id: 'secret-library-id' } } },
@@ -302,26 +324,49 @@ describe('bridge server (PIN roles)', () => {
       const system = (m.snap as { system?: Record<string, unknown> } | undefined)?.system;
       return m.t === 'snapshot' && !!system && !Object.hasOwn(system, 'raw') && !Object.hasOwn(system, 'lockPassword');
     };
-    await expect(v.wait(redacted)).resolves.toMatchObject({ t: 'snapshot' });
-    await expect(o.wait(redacted)).resolves.toMatchObject({ t: 'snapshot' });
-    await expect(a.wait((m) => m.t === 'snapshot' && Object.hasOwn((m.snap as { system: object }).system, 'raw'))).resolves.toMatchObject({ t: 'snapshot' });
+    await expect(v.wait(redacted)).resolves.toMatchObject({ t: 'snapshot', key: PUBLIC_KEY });
+    await expect(o.wait(redacted)).resolves.toMatchObject({ t: 'snapshot', key: PUBLIC_KEY });
+    await expect(a.wait((m) => m.t === 'snapshot' && Object.hasOwn((m.snap as { system: object }).system, 'raw'))).resolves.toMatchObject({ t: 'snapshot', key: PUBLIC_KEY });
+    hub.emit('meters', KEY, { db: [-20, -21], status: 0 });
+    await expect(v.wait((m) => m.t === 'meters' && m.status === 0)).resolves.toMatchObject({ key: PUBLIC_KEY });
+    hub.emit('proxy', KEY, hub.get(KEY)!.proxy.state());
+    await expect(o.wait((m) => m.t === 'proxy')).resolves.toMatchObject({ key: PUBLIC_KEY, state: { reference: null } });
+    hub.emit('external', KEY, { changes: 1 });
+    await expect(v.wait((m) => m.t === 'external')).resolves.toMatchObject({ key: PUBLIC_KEY });
     hub.emit('frame', KEY, { dir: 'rx', hex: 'aa', t: 1 });
-    await expect(a.wait((m) => m.t === 'frame' && m.hex === 'aa')).resolves.toMatchObject({ hex: 'aa' });
+    await expect(a.wait((m) => m.t === 'frame' && m.hex === 'aa')).resolves.toMatchObject({ key: PUBLIC_KEY, hex: 'aa' });
     expect((await a.req({ t: 'hello' })).value).toMatchObject({ role: 'viewer' });
     await expect(a.wait(redacted)).resolves.toMatchObject({ t: 'snapshot' });
+    expect(await a.req({ t: 'subscribe', key: KEY })).toMatchObject({ ok: false, error: 'appareil inconnu' });
     hub.emit('frame', KEY, { dir: 'rx', hex: 'bb', t: 2 });
     await expect(a.wait((m) => m.t === 'frame' && m.hex === 'bb', 100)).rejects.toThrow('timeout');
     expect((await a.req({ t: 'hello', pin: '4321' })).value).toMatchObject({ role: 'admin' });
     expect(await a.req({ t: 'action', key: KEY, action: { t: 'phase', ch: 4, inv: true } })).toMatchObject({ ok: true });
+    expect(JSON.stringify(v.msgs)).not.toContain(USB_PATH);
+    expect(JSON.stringify(v.msgs)).not.toContain(SERIAL_PATH);
+    expect(JSON.stringify(v.msgs)).not.toContain(KEY);
+    expect(JSON.stringify(o.msgs)).not.toContain(USB_PATH);
+    expect(JSON.stringify(o.msgs)).not.toContain(SERIAL_PATH);
+    expect(JSON.stringify(o.msgs)).not.toContain(KEY);
     v.close(); o.close(); a.close();
   });
 
   it('locks an address out after repeated wrong PINs', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
     const c = new TestClient(url);
-    await c.open();
-    for (let i = 0; i < 5; i++) expect(await c.req({ t: 'hello', pin: '0000' })).toMatchObject({ ok: false, error: 'code incorrect' });
-    expect(await c.req({ t: 'hello', pin: '4321' })).toMatchObject({ ok: false, error: 'trop de codes erronés, réessayez dans une minute' });
-    c.close();
+    try {
+      await c.open();
+      expect(await c.req({ t: 'hello', pin: '0000' })).toMatchObject({ ok: false, error: 'code incorrect' });
+      expect(await c.req({ t: 'hello' })).toMatchObject({ ok: true, value: { role: 'viewer' } });
+      expect(await c.req({ t: 'hello', pin: '1111' })).toMatchObject({ ok: true, value: { role: 'operator' } });
+      for (let i = 0; i < 5; i++) {
+        expect(await c.req({ t: 'hello', pin: '0000' })).toMatchObject({ ok: false, error: 'code incorrect' });
+        if (i < 4) expect(await c.req({ t: 'hello' })).toMatchObject({ ok: true, value: { role: 'viewer' } });
+      }
+      expect(await c.req({ t: 'hello', pin: '4321' })).toMatchObject({ ok: false, error: 'trop de codes erronés, réessayez dans une minute' });
+      now.mockReturnValue(1_800_000_060_001);
+      expect(await c.req({ t: 'hello', pin: '4321' })).toMatchObject({ ok: true, value: { role: 'admin' } });
+    } finally { c.close(); now.mockRestore(); }
   });
 });
 
@@ -358,10 +403,13 @@ describe('bridge server (read-only boundary)', () => {
     const options = { port: 0, webDir: null, library, hub, log: () => {} };
     try {
       expect(() => startServer({ ...options, host: '0.0.0.0' })).toThrow('adresse d’écoute générique interdite');
+      expect(() => startServer({ ...options, host: '0.0.0.0', sandbox: sandboxOf([]) })).toThrow('adresse d’écoute générique interdite');
       expect(() => startServer({ ...options, host: '0:0:0:0:0:0:0:0' })).toThrow('adresse d’écoute générique interdite');
       expect(() => startServer({ ...options, host: '127.0.0.1', allowOrigins: ['*'] })).toThrow(/origine autorisée invalide|invalid allowed origin/);
+      expect(() => startServer({ ...options, host: '127.0.0.1', publicSandbox: publicSandboxCapability() })).toThrow('capacité de démonstration publique invalide');
       expect(() => startServer({ ...options, host: '127.999.999.999' })).toThrow('TLS requis');
       expect(() => startServer({ ...options, host: '192.0.2.10' })).toThrow('TLS requis');
+      expect(() => startServer({ ...options, host: '192.0.2.10', sandbox: sandboxOf([]) })).toThrow('TLS requis');
     } finally {
       await hub.close(); await rm(dir, { recursive: true, force: true });
     }
@@ -660,7 +708,7 @@ describe('command line', () => {
   it('opens a demo instance to anyone with --sandbox or DSP_STUDIO_SANDBOX', () => {
     expect(parseArgs([]).sandbox).toBe(false);
     expect(parseArgs(['--sandbox']).sandbox).toBe(true);
-    expect(parseArgs(['--sandbox', '--host', '0.0.0.0'])).toMatchObject({ sandbox: true, host: '0.0.0.0' });
+    expect(parseArgs(['--sandbox', '--host', '0.0.0.0'], true)).toMatchObject({ sandbox: true, host: '0.0.0.0' });
     process.env.DSP_STUDIO_SANDBOX = '1';
     try { expect(parseArgs([]).sandbox).toBe(true); } finally { delete process.env.DSP_STUDIO_SANDBOX; }
   });
@@ -679,6 +727,8 @@ describe('command line', () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       expect(() => parseArgs(['--host', '0.0.0.0'])).toThrow('exit 2');
+      expect(() => parseArgs(['--sandbox', '--host', '0.0.0.0'])).toThrow('exit 2');
+      expect(() => parseArgs(['--host', '0.0.0.0'], true)).toThrow('exit 2');
       expect(() => parseArgs(['--host', '0:0:0:0:0:0:0:0'])).toThrow('exit 2');
       expect(() => parseArgs(['--host', '192.0.2.10'])).toThrow('exit 2');
       expect(() => parseArgs(['--host', '192.0.2.10', '--cert', 'c', '--key', 'k', '--pin', 'short', '--operator-pin', 'also-short'])).toThrow('exit 2');
@@ -693,11 +743,66 @@ describe('command line', () => {
       expect(parseArgs([
         '--host', '192.0.2.10', '--cert', 'c', '--key', 'k', '--allow-origin', 'https://studio.example.test',
       ])).toMatchObject({ host: '192.0.2.10', pin: 'admin-secret-123', operatorPin: 'operator-secret-456' });
+      expect(parseArgs([
+        '--sandbox', '--host', '192.0.2.10', '--cert', 'c', '--key', 'k',
+      ])).toMatchObject({ sandbox: true, host: '192.0.2.10', pin: 'admin-secret-123', operatorPin: 'operator-secret-456' });
     } finally {
       delete process.env.DSP_STUDIO_PIN;
       delete process.env.DSP_STUDIO_OPERATOR_PIN;
       exit.mockRestore(); err.mockRestore();
     }
+  });
+
+  it('consumes a private public-demo marker once and binds it to its exact data directory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsp-public-sandbox-'));
+    const first = join(root, 'first');
+    const other = join(root, 'other');
+    await mkdir(first); await mkdir(other);
+    try {
+      const grant = createPublicSandboxGrant(first);
+      expect(grant.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(await readFile(grant.marker, 'utf8')).not.toContain(grant.token);
+      expect(await consumePublicSandbox(first, true, grant.token)).toBeDefined();
+      await expect(access(grant.marker)).rejects.toThrow();
+      await expect(consumePublicSandbox(first, true, grant.token)).rejects.toThrow('absent');
+
+      const misplaced = createPublicSandboxGrant(first);
+      expect(misplaced.token).not.toBe(grant.token);
+      await copyFile(misplaced.marker, join(other, PUBLIC_SANDBOX_MARKER));
+      await expect(consumePublicSandbox(other, true, misplaced.token)).rejects.toThrow('invalide');
+      await expect(access(join(other, PUBLIC_SANDBOX_MARKER))).rejects.toThrow();
+
+      await expect(consumePublicSandbox(other, true, 'A'.repeat(43))).rejects.toThrow('absent');
+      const wrongMode = createPublicSandboxGrant(first);
+      await expect(consumePublicSandbox(first, false, wrongMode.token)).rejects.toThrow('invalide');
+      if (process.platform !== 'win32') {
+        const publicMarker = createPublicSandboxGrant(first);
+        await chmod(publicMarker.marker, 0o644);
+        await expect(consumePublicSandbox(first, true, publicMarker.token)).rejects.toThrow('non privé');
+      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('keeps bridge secrets and capability out of emulator and firmware child environments', () => {
+    const clean = sanitizedChildEnv({
+      PATH: 'safe', DSP_STUDIO_PIN: 'admin-secret', DSP_STUDIO_OPERATOR_PIN: 'operator-secret',
+      DSP_STUDIO_PUBLIC_SANDBOX_TOKEN: 'capability',
+    });
+    expect(clean).toEqual({ PATH: 'safe' });
+  });
+
+  it('issues credentials and a fresh capability only to each bridge child environment', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-child-env-'));
+    try {
+      const secrets = { DSP_STUDIO_PIN: 'admin-secret', DSP_STUDIO_OPERATOR_PIN: 'operator-secret' };
+      const first = bridgeChildEnv(dir, { PATH: 'safe', ...secrets }, secrets);
+      const firstToken = first.DSP_STUDIO_PUBLIC_SANDBOX_TOKEN;
+      expect(first).toMatchObject({ PATH: 'safe', ...secrets });
+      expect(firstToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      const second = bridgeChildEnv(dir, { PATH: 'safe', ...secrets }, secrets);
+      expect(second.DSP_STUDIO_PUBLIC_SANDBOX_TOKEN).not.toBe(firstToken);
+      expect(sanitizedChildEnv(first)).toEqual({ PATH: 'safe' });
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });
 
@@ -714,6 +819,38 @@ describe('remembered devices', () => {
     expect(d.info()).toMatchObject({ state: 'idle', error: null });
     expect(d.session).toBeNull();
     await hub.close();
+  });
+
+  it('migrates stable unique opaque public IDs and regenerates malformed or duplicate values', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-public-ids-'));
+    const file = join(dir, 'bridge.json');
+    try {
+      const first = new Hub();
+      const a = first.add({ kind: 'usb', path: '\\\\?\\hid#private-a' }, undefined, false);
+      expect(a.publicId).toMatch(/^device_[A-Za-z0-9_-]{22}$/);
+      await writeFile(file, JSON.stringify({ devices: first.saved() }));
+      const loaded = await loadSaved(file);
+      const restarted = new Hub();
+      const stable = restarted.add(loaded.devices[0].spec, loaded.devices[0].label, false, loaded.devices[0]);
+      expect(stable.publicId).toBe(a.publicId);
+
+      const malformed = restarted.add(
+        { kind: 'serial', path: 'COM88' }, undefined, false,
+        { publicId: 'device_invalid', proxy: false, wanted: false, reference: null },
+      );
+      expect(malformed.publicId).toMatch(/^device_[A-Za-z0-9_-]{22}$/);
+      expect(malformed.publicId).not.toBe('device_invalid');
+      const duplicate = restarted.add(
+        { kind: 'serial', path: 'COM89' }, undefined, false,
+        { publicId: stable.publicId, proxy: false, wanted: false, reference: null },
+      );
+      expect(duplicate.publicId).not.toBe(stable.publicId);
+      expect(new Set(restarted.saved().map((d) => d.publicId)).size).toBe(restarted.saved().length);
+
+      await writeFile(file, JSON.stringify({ devices: [{ spec: { kind: 'usb', path: 'secret' }, publicId: 'bad' }] }));
+      expect((await loadSaved(file)).devices[0].publicId).toBeUndefined();
+      await first.close(); await restarted.close();
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });
 

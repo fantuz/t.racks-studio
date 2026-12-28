@@ -23,6 +23,9 @@ The demo runs the bridge in **sandbox** mode (`--sandbox`), made for an instance
 - the container binds its internal interfaces so Docker can publish the page, but the WebSocket
   still requires its exact browser Host and Origin; stale physical LAN, USB or serial records are
   hidden and refused on every device path;
+- every bridge child gets a fresh 256-bit capability in its environment and consumes a private,
+  one-use marker bound to the newly recreated run directory before reading state or binding; an
+  ordinary `--sandbox` flag cannot enable a public listener;
 - *Search the network* lists the emulated DSPs without sending anything on the network; no USB or
   serial port is listed;
 - at most 8 devices in the list and 50 library entries.
@@ -32,7 +35,9 @@ is the point of a demo. Set `DSP_STUDIO_PIN` to keep the settings for yourself (
 only look), or `DSP_STUDIO_OPERATOR_PIN` for volumes, mutes and presets only.
 
 The container runs without privileges (user `node`, uid 1000), works with a read-only root file
-system, and writes only to `/data`.
+system, and writes only to `/data`. Administrator/operator secrets and the one-use capability are
+passed only to the bridge child; firmware downloaders and Python emulators receive a scrubbed
+environment.
 
 **The firmware belongs to Thomann** and is not part of the image. At the first start the container
 downloads it in the background from Thomann’s website (`fast-images.static-thomann.de`, HTTPS) and

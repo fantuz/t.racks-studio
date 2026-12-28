@@ -28,12 +28,14 @@
 // come in as soon as no screen is open. A failed download is tried again later, less and less often.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { PUBLIC_SANDBOX_ENV, PUBLIC_SANDBOX_MARKER } from '../../apps/bridge/src/main.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const MODELS = ['206', '408'] as const;
@@ -54,6 +56,41 @@ export interface DemoConfig {
 }
 
 const log = (msg: string): void => console.log(`[demo] ${msg}`);
+const SECRET_ENV = ['DSP_STUDIO_PIN', 'DSP_STUDIO_OPERATOR_PIN', PUBLIC_SANDBOX_ENV] as const;
+
+/** Environment inherited by firmware tools: never bridge credentials or public-demo capabilities. */
+export function sanitizedChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out = { ...env };
+  for (const key of SECRET_ENV) delete out[key];
+  return out;
+}
+
+/** One fresh, one-use capability for exactly this newly recreated bridge data directory. */
+export function createPublicSandboxGrant(data: string): { token: string; marker: string } {
+  const exact = resolve(data);
+  const marker = join(exact, PUBLIC_SANDBOX_MARKER);
+  const token = randomBytes(32).toString('base64url');
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  rmSync(marker, { force: true });
+  chmodSync(exact, 0o700);
+  writeFileSync(marker, JSON.stringify({ version: 1, data: exact, tokenHash }), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  return { token, marker };
+}
+
+/** Environment of the bridge child only; a new capability is issued on every call/restart. */
+export function bridgeChildEnv(
+  data: string,
+  base: NodeJS.ProcessEnv,
+  secrets: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const grant = createPublicSandboxGrant(data);
+  const env = sanitizedChildEnv(base);
+  for (const key of ['DSP_STUDIO_PIN', 'DSP_STUDIO_OPERATOR_PIN'] as const) {
+    if (secrets[key]) env[key] = secrets[key];
+  }
+  env[PUBLIC_SANDBOX_ENV] = grant.token;
+  return env;
+}
 
 function models(value: string | undefined, fallback: string, name: string): Model[] {
   const raw = (value?.trim() || fallback).toLowerCase();
@@ -137,14 +174,14 @@ class Child {
   readonly name: string;
   private readonly cmd: string;
   private readonly args: string[];
-  private readonly env: NodeJS.ProcessEnv;
+  private readonly env: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv);
   private proc: ChildProcess | null = null;
   private wanted = false;
   private delay = 3000;
   private startedAt = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(name: string, cmd: string, args: string[], env: NodeJS.ProcessEnv = process.env) {
+  constructor(name: string, cmd: string, args: string[], env: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv) = sanitizedChildEnv()) {
     this.name = name;
     this.cmd = cmd;
     this.args = args;
@@ -154,7 +191,7 @@ class Child {
   start(): void {
     this.wanted = true;
     this.startedAt = Date.now();
-    const p = spawn(this.cmd, this.args, { cwd: ROOT, env: this.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn(this.cmd, this.args, { cwd: ROOT, env: typeof this.env === 'function' ? this.env() : this.env, stdio: ['ignore', 'pipe', 'pipe'] });
     this.proc = p;
     for (const stream of [p.stdout, p.stderr]) {
       if (stream) createInterface({ input: stream }).on('line', (line) => console.log(`[${this.name}] ${line}`));
@@ -191,6 +228,8 @@ class Child {
 
 export class Demo {
   readonly cfg: DemoConfig;
+  private readonly childEnv: NodeJS.ProcessEnv;
+  private readonly bridgeSecrets: NodeJS.ProcessEnv;
   private children: Child[] = [];
   private busy = false;
   private stopped = false;
@@ -210,7 +249,16 @@ export class Demo {
   /** a reset that waits for the last screen to close (its reason) */
   private pending: string | null = null;
 
-  constructor(cfg: DemoConfig) { this.cfg = cfg; }
+  constructor(cfg: DemoConfig, env: NodeJS.ProcessEnv = process.env) {
+    this.cfg = cfg;
+    this.childEnv = sanitizedChildEnv(env);
+    this.bridgeSecrets = {};
+    for (const key of ['DSP_STUDIO_PIN', 'DSP_STUDIO_OPERATOR_PIN'] as const) {
+      if (env[key]) this.bridgeSecrets[key] = env[key];
+      delete env[key];
+    }
+    delete env[PUBLIC_SANDBOX_ENV];
+  }
 
   private emulatorReady(): boolean {
     if (this.runtime === null) {
@@ -239,7 +287,7 @@ export class Demo {
     if (!missing.length) return;
     log(`downloading the official firmware of the DSP ${missing.join(' and ')} from Thomann's site`);
     const p = spawn(this.cfg.python, [join(ROOT, 'emulator/fetch_firmware.py'), '--out', join(this.cfg.dir, 'firmware'), ...missing], {
-      cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...this.childEnv, PYTHONUNBUFFERED: '1' },
     });
     this.fetcher = p;
     for (const stream of [p.stdout, p.stderr]) {
@@ -272,20 +320,22 @@ export class Demo {
     const { cfg } = this;
     const run = join(cfg.dir, 'run');
     await rm(run, { recursive: true, force: true });
-    await mkdir(join(run, 'bridge'), { recursive: true });
+    const bridgeData = join(run, 'bridge');
+    await mkdir(bridgeData, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') await chmod(bridgeData, 0o700);
     this.pending = null; // this start takes the firmware that is here
     const emulators = this.emulatorModels();
     const devices = seedDevices(emulators, cfg.virtual);
-    await writeFile(join(run, 'bridge', 'bridge.json'), JSON.stringify({ devices }, null, 1));
+    await writeFile(join(bridgeData, 'bridge.json'), JSON.stringify({ devices }, null, 1));
 
-    const pyEnv = { ...process.env, PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' };
+    const pyEnv = { ...this.childEnv, PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' };
     this.children = emulators.map((m, i) => new Child(`dsp${m}${emulators.length > new Set(emulators).size ? `-${i + 1}` : ''}`, cfg.python, [
       join(ROOT, 'emulator/server.py'), m, '--host', '127.0.0.1', '--port', String(EMULATOR_PORT + i),
       '--firmware', firmwareFile(cfg.dir, m), '--state', join(run, `emulator-${i + 1}`), '--pause-when-idle',
     ], pyEnv));
     this.children.push(new Child('bridge', process.execPath, [
-      join(ROOT, 'apps/bridge/src/main.ts'), '--data', join(run, 'bridge'), '--port', String(cfg.port), '--sandbox', ...cfg.bridgeArgs,
-    ]));
+      join(ROOT, 'apps/bridge/src/main.ts'), '--data', bridgeData, '--port', String(cfg.port), '--sandbox', ...cfg.bridgeArgs,
+    ], () => bridgeChildEnv(bridgeData, this.childEnv, this.bridgeSecrets)));
     for (const c of this.children) c.start();
     this.visited = false;
     this.lastSeen = Date.now();

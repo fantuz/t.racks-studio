@@ -6,17 +6,24 @@
 // mode that were connected when it stopped: those are connected again at once.
 
 import { existsSync } from 'node:fs';
-import { readFile, writeFile, rename } from 'node:fs/promises';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { lstat, readFile, writeFile, rename, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateSource } from '@dsp-studio/protocol';
 import { locale, pickLang, setLang, t, tm } from '@dsp-studio/i18n';
-import { Hub, type SavedDevice } from './hub.ts';
+import { Hub, isPublicDeviceId, type SavedDevice } from './hub.ts';
 import { Levelers } from './leveler.ts';
 import { Library } from './library.ts';
 import { lanUrls } from './net.ts';
-import { BRIDGE_VERSION, isLoopbackHost, isWildcardHost, sandboxOf, startServer } from './server.ts';
+import {
+  BRIDGE_VERSION, isLoopbackHost, isWildcardHost, publicSandboxCapability, sandboxOf, startServer,
+  type PublicSandboxCapability,
+} from './server.ts';
+
+export const PUBLIC_SANDBOX_ENV = 'DSP_STUDIO_PUBLIC_SANDBOX_TOKEN';
+export const PUBLIC_SANDBOX_MARKER = '.public-sandbox-capability';
 
 // messages in the language of the system (LANG=de_DE.UTF-8...), English by default
 setLang(pickLang([process.env.LC_ALL, process.env.LC_MESSAGES, process.env.LANG, Intl.DateTimeFormat().resolvedOptions().locale]));
@@ -73,7 +80,7 @@ export function listenerFailureMessage(error: NodeJS.ErrnoException, port: numbe
   return null;
 }
 
-export function parseArgs(argv: string[]): Args {
+export function parseArgs(argv: string[], publicSandboxRequested = false): Args {
   const here = dirname(fileURLToPath(import.meta.url));
   const defWeb = resolve(here, '../../web/dist');
   const a: Args = {
@@ -122,8 +129,9 @@ export function parseArgs(argv: string[]): Args {
       if (!/^https?:$/.test(u.protocol) || u.origin !== origin || u.username || u.password) throw new Error();
     } catch { fail(t('origine autorisée invalide : {0}', origin)); }
   }
-  if (isWildcardHost(a.host) && !a.sandbox) fail(t('une adresse d’écoute générique est interdite ; choisissez une adresse précise'));
-  if (!isLoopbackHost(a.host) && !a.sandbox) {
+  const publicSandbox = a.sandbox && publicSandboxRequested;
+  if (isWildcardHost(a.host) && !publicSandbox) fail(t('une adresse d’écoute générique est interdite ; choisissez une adresse précise'));
+  if (!isLoopbackHost(a.host) && !publicSandbox) {
     const strong = (p: string | undefined): boolean => !!p && /^[\x21-\x7e]{12,128}$/.test(p);
     if (pinInArgv || operatorPinInArgv) {
       fail(t('les codes d’une écoute réseau doivent venir des variables d’environnement, pas de la ligne de commande'));
@@ -137,6 +145,41 @@ export function parseArgs(argv: string[]): Args {
     }
   }
   return a;
+}
+
+interface PublicSandboxMarker { version: 1; data: string; tokenHash: string }
+
+/** Consume the one-use marker made by deploy/demo before any saved state is opened. */
+export async function consumePublicSandbox(
+  data: string,
+  sandbox: boolean,
+  token: string | undefined,
+): Promise<PublicSandboxCapability | undefined> {
+  if (!token) return undefined;
+  const marker = join(data, PUBLIC_SANDBOX_MARKER);
+  try {
+    if (!sandbox || !/^[A-Za-z0-9_-]{43}$/.test(token) || Buffer.from(token, 'base64url').length !== 32) {
+      throw new Error('capacité de démonstration publique invalide');
+    }
+    const st = await lstat(marker);
+    const wrongOwner = typeof process.getuid === 'function' && st.uid !== process.getuid();
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 2048 || wrongOwner || (process.platform !== 'win32' && (st.mode & 0o077) !== 0)) {
+      throw new Error('marqueur de démonstration publique non privé');
+    }
+    const parsed = JSON.parse(await readFile(marker, 'utf8')) as Partial<PublicSandboxMarker>;
+    const digest = createHash('sha256').update(token).digest();
+    const expected = typeof parsed.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(parsed.tokenHash)
+      ? Buffer.from(parsed.tokenHash, 'hex') : Buffer.alloc(0);
+    if (parsed.version !== 1 || parsed.data !== resolve(data) || expected.length !== digest.length || !timingSafeEqual(expected, digest)) {
+      throw new Error('capacité de démonstration publique invalide');
+    }
+    return publicSandboxCapability();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('marqueur de démonstration publique absent');
+    throw error;
+  } finally {
+    await unlink(marker).catch(() => {});
+  }
 }
 
 interface Saved { devices: SavedDevice[] }
@@ -154,6 +197,7 @@ export async function loadSaved(file: string): Promise<Saved> {
       try {
         devices.push({
           spec: validateSource(d?.spec), label: typeof d?.label === 'string' ? d.label : undefined,
+          publicId: isPublicDeviceId(d?.publicId) ? d.publicId : undefined,
           proxy: d?.proxy === true, wanted: d?.wanted === true, reference: isReference(d?.reference) ? d.reference : null,
         });
       } catch { /* skip */ }
@@ -167,7 +211,10 @@ const STATE_TEXT: Record<string, string> = {
 };
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
-  const args = parseArgs(argv);
+  const publicSandboxToken = process.env[PUBLIC_SANDBOX_ENV];
+  delete process.env[PUBLIC_SANDBOX_ENV];
+  const args = parseArgs(argv, !!publicSandboxToken);
+  const publicSandbox = await consumePublicSandbox(args.data, args.sandbox, publicSandboxToken);
   const hasAccessCodes = !!(args.pin || args.operatorPin);
   // Do not leave inherited access codes available to subprocesses started later in this process.
   delete process.env.DSP_STUDIO_PIN;
@@ -190,25 +237,28 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
 
   let lastSaved = JSON.stringify(saved.devices);
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  const persistNow = async (): Promise<void> => {
+    const devices = hub.saved();
+    const text = JSON.stringify(devices);
+    if (text === lastSaved) return;
+    try {
+      await writeFile(stateFile + '.tmp', JSON.stringify({ devices }, null, 1));
+      await rename(stateFile + '.tmp', stateFile);
+      lastSaved = text;
+    } catch (e) { log(t('impossible d’enregistrer {0} : {1}', stateFile, tm((e as Error).message))); }
+  };
   const persist = (): void => {
     if (saveTimer) return;
     saveTimer = setTimeout(async () => {
       saveTimer = null;
-      const devices = hub.saved();
-      const text = JSON.stringify(devices);
-      if (text === lastSaved) return;
-      lastSaved = text;
-      try {
-        await writeFile(stateFile + '.tmp', JSON.stringify({ devices }, null, 1));
-        await rename(stateFile + '.tmp', stateFile);
-      } catch (e) { log(t('impossible d’enregistrer {0} : {1}', stateFile, tm((e as Error).message))); }
+      await persistNow();
     }, 500);
   };
 
   const tls = args.cert && args.key ? { cert: await readFile(args.cert), key: await readFile(args.key) } : undefined;
   const server = await startServer({
     port: args.port, host: args.host, webDir: args.web, library, hub, levelers, tls, allowOrigins: args.allowOrigins,
-    pins: { admin: args.pin, operator: args.operatorPin }, sandbox, readOnly: args.readOnly,
+    pins: { admin: args.pin, operator: args.operatorPin }, sandbox, publicSandbox, readOnly: args.readOnly,
     onDevicesChanged: persist, log,
   }).catch((e: NodeJS.ErrnoException) => {
     const message = listenerFailureMessage(e, args.port);
@@ -218,6 +268,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   // startServer retains only per-start salted derivations.
   args.pin = undefined;
   args.operatorPin = undefined;
+  // Persist legacy/malformed/duplicate public IDs only after the listener passed preflight.
+  if (JSON.stringify(hub.saved()) !== lastSaved) await persistNow();
 
   const states = new Map<string, string>();
   hub.on('devices', (list: ReturnType<Hub['list']>) => {

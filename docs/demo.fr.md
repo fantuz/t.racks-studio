@@ -25,6 +25,9 @@ La démo fait tourner le pont en mode **bac à sable** (`--sandbox`), prévu pou
 - le conteneur écoute ses interfaces internes pour que Docker puisse publier la page, mais le
   WebSocket exige toujours le Host et l’Origin exacts du navigateur ; tout ancien appareil LAN
   physique, USB ou série est masqué et refusé sur chaque chemin d’accès ;
+- chaque processus pont reçoit dans son environnement une nouvelle capacité de 256 bits et consomme
+  avant toute lecture ou écoute un marqueur privé, utilisable une seule fois et lié au dossier
+  d’exécution recréé ; `--sandbox` seul ne permet pas une écoute publique ;
 - *Rechercher sur le réseau* liste les DSP émulés sans rien envoyer sur le réseau ; aucun port USB
   ou série n’est proposé ;
 - 8 appareils au plus dans la liste et 50 entrées dans la bibliothèque.
@@ -35,7 +38,9 @@ peuvent alors que regarder), `DSP_STUDIO_OPERATOR_PIN` leur laisse les volumes, 
 presets.
 
 Le conteneur tourne sans privilège (utilisateur `node`, uid 1000), fonctionne avec un système de
-fichiers en lecture seule et n’écrit que dans `/data`.
+fichiers en lecture seule et n’écrit que dans `/data`. Les codes administrateur/opérateur et la
+capacité à usage unique ne sont transmis qu’au processus pont ; les téléchargeurs et émulateurs
+Python reçoivent un environnement expurgé.
 
 **Le firmware appartient à Thomann** et ne fait pas partie de l’image. Au premier démarrage, le
 conteneur le télécharge en arrière-plan depuis le site de Thomann (`fast-images.static-thomann.de`,
