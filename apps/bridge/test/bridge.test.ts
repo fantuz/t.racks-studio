@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState } from '@dsp-studio/protocol';
@@ -395,7 +395,7 @@ describe('bridge server (heartbeat)', () => {
 describe('command line', () => {
   it('parses the server options, PINs also from the environment', () => {
     const a = parseArgs(['--port', '9090', '--pin', '1234', '--operator-pin', '5678', '--data', '/tmp/tracks-test', '--quiet']);
-    expect(a).toMatchObject({ port: 9090, pin: '1234', operatorPin: '5678', data: '/tmp/tracks-test', quiet: true });
+    expect(a).toMatchObject({ port: 9090, pin: '1234', operatorPin: '5678', data: resolve('/tmp/tracks-test'), quiet: true });
     process.env.DSP_STUDIO_PIN = '9999';
     try { expect(parseArgs([]).pin).toBe('9999'); } finally { delete process.env.DSP_STUDIO_PIN; }
   });

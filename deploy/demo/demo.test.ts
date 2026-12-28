@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import os from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { sandboxOf } from '../../apps/bridge/src/server.ts';
 import { nextAt, parseTime, readConfig, seedDevices } from './demo.ts';
 
@@ -29,7 +29,7 @@ describe('demo instance settings', () => {
       PORT: '9000', DEMO_DIR: '/data', DEMO_EMULATORS: 'none', DEMO_VIRTUAL: 'DSP206, 408 408',
       DEMO_RESET_AT: 'off', DEMO_IDLE_RESET: '0', PYTHON: '/opt/emulator/bin/python',
     }, ['--allow-origin', 'https://dsp.example.org'])).toEqual({
-      port: 9000, dir: '/data', emulators: [], virtual: ['206', '408', '408'],
+      port: 9000, dir: resolve('/data'), emulators: [], virtual: ['206', '408', '408'],
       resetAt: null, idleMinutes: 0, python: '/opt/emulator/bin/python', bridgeArgs: ['--allow-origin', 'https://dsp.example.org'],
     });
     expect(() => readConfig({ DEMO_EMULATORS: '206,308' })).toThrow('DEMO_EMULATORS: unknown model "308"');
