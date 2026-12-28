@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState } from '@dsp-studio/protocol';
 import { Hub, type DeviceInfo } from '../src/hub.ts';
 import { Library } from '../src/library.ts';
-import { hostAllowed, originAllowed, sandboxOf, startServer } from '../src/server.ts';
+import { hostAllowed, isLoopbackHost, originAllowed, sandboxOf, startServer } from '../src/server.ts';
 import { listenerFailureMessage, loadSaved, parseArgs } from '../src/main.ts';
 
 type Msg = Record<string, unknown> & { t: string };
@@ -203,6 +203,14 @@ describe('bridge server (open access)', () => {
     expect(hostAllowed('192.168.1.5:8080', ['192.168.1.5:8080'])).toBe(true);
     expect(hostAllowed('evil.example', ['192.168.1.5:8080'])).toBe(false);
     expect(hostAllowed(undefined, ['192.168.1.5:8080'])).toBe(false);
+    expect(isLoopbackHost('127.0.0.1')).toBe(true);
+    expect(isLoopbackHost('127.255.255.255')).toBe(true);
+    expect(isLoopbackHost('::1')).toBe(true);
+    expect(isLoopbackHost('127.999.999.999')).toBe(false);
+    expect(isLoopbackHost('127.01.1.1')).toBe(false);
+    expect(isLoopbackHost('localhost.example')).toBe(false);
+    expect(isLoopbackHost(' localhost ')).toBe(false);
+    expect(isLoopbackHost('[::1]')).toBe(false);
   });
 });
 
@@ -258,8 +266,12 @@ describe('bridge server (PIN roles)', () => {
 
     const o = new TestClient(url);
     await o.open();
-    expect((await o.req({ t: 'hello', pin: '1111' })).value).toMatchObject({ role: 'operator' });
+    const operatorHello = (await o.req({ t: 'hello', pin: '1111' })).value as { role: string; devices: DeviceInfo[] };
+    expect(operatorHello).toMatchObject({ role: 'operator' });
+    expect(operatorHello.devices.find((d) => d.label === 'USB secret')?.spec).not.toHaveProperty('path');
+    expect(operatorHello.devices.find((d) => d.label === 'Serial secret')?.spec).toMatchObject({ path: '[redacted]' });
     const operatorSub = await o.req({ t: 'subscribe', key: KEY });
+    expect(operatorSub).toMatchObject({ ok: true, value: { proxy: { reference: null } } });
     expect((operatorSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('raw');
     expect((operatorSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('lockPassword');
     expect(await o.req({ t: 'action', key: KEY, action: { t: 'gain', ch: 4, raw: 200 } })).toMatchObject({ ok: true });
@@ -344,6 +356,7 @@ describe('bridge server (read-only boundary)', () => {
       expect(() => startServer({ ...options, host: '0.0.0.0' })).toThrow('adresse d’écoute générique interdite');
       expect(() => startServer({ ...options, host: '0:0:0:0:0:0:0:0' })).toThrow('adresse d’écoute générique interdite');
       expect(() => startServer({ ...options, host: '127.0.0.1', allowOrigins: ['*'] })).toThrow(/origine autorisée invalide|invalid allowed origin/);
+      expect(() => startServer({ ...options, host: '127.999.999.999' })).toThrow('TLS requis');
       expect(() => startServer({ ...options, host: '192.0.2.10' })).toThrow('TLS requis');
     } finally {
       await hub.close(); await rm(dir, { recursive: true, force: true });

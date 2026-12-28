@@ -6,6 +6,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { t } from '@dsp-studio/i18n';
@@ -86,8 +87,11 @@ const MIME: Record<string, string> = {
 };
 
 export function isLoopbackHost(host: string): boolean {
-  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  return h === 'localhost' || h === '::1' || /^127(?:\.\d{1,3}){3}$/.test(h);
+  if (host !== host.trim()) return false;
+  const h = host.toLowerCase();
+  if (h === 'localhost' || h === '::1') return true;
+  if (isIP(h) !== 4) return false;
+  return h.split('.', 1)[0] === '127';
 }
 
 export function isWildcardHost(host: string): boolean {
@@ -187,7 +191,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(msg));
   };
   const infoFor = (c: Client, info: DeviceInfo): DeviceInfo => {
-    if (c.role !== 'viewer') return info;
+    if (c.role === 'admin') return info;
     if (info.spec.kind === 'usb') {
       const { path: _path, ...spec } = info.spec;
       return { ...info, spec };
@@ -197,7 +201,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   };
   const devicesFor = (c: Client, list = o.hub.list()): DeviceInfo[] => list.map((d) => infoFor(c, d));
   const proxyFor = (c: Client, state: unknown): unknown => {
-    if (c.role !== 'viewer' || !state || typeof state !== 'object') return state;
+    if (c.role === 'admin' || !state || typeof state !== 'object') return state;
     return { ...(state as Record<string, unknown>), reference: null };
   };
   const snapshotFor = (c: Client, snap: SessionSnapshot | null): unknown => {
