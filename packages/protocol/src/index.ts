@@ -19,3 +19,4 @@ export * from './devices.ts';
 export * from './probe.ts';
 export * from './leveler.ts';
 export * from './proxy.ts';
+export * from './adamaudio.ts';
