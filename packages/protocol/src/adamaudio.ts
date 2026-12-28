@@ -1,10 +1,11 @@
 /**
- * Strict preview-only boundary for ADAM Controller external-DSP schema 1.
+ * Strict preview-only boundary for the versioned ADAM Controller golden fixture.
  *
- * This module deliberately imports no session, transport or command code.  A
- * validated document can be displayed and compared, but cannot be applied to
- * a DSP.  ADAM AES70/OCP.1 and the t.racks management protocol remain
- * unrelated.
+ * This module deliberately imports no session, transport or command code.  It
+ * accepts an already-parsed semantic object from the repository fixture; it is
+ * not a general JSON or file importer.  The preview can be displayed and
+ * compared, but cannot be applied to a DSP.  ADAM AES70/OCP.1 and the t.racks
+ * management protocol remain unrelated.
  */
 
 const FORMAT = 'adamaudio-controller/external-dsp-plan';
@@ -74,7 +75,7 @@ export class AdamExternalDspError extends Error {
   }
 }
 
-export interface AdamExternalDspPreview {
+export interface AdamGoldenFixturePreview {
   format: typeof FORMAT;
   schema: 1;
   topology: 'transparent-front-end';
@@ -162,8 +163,8 @@ const UNKNOWN_STAGES = [
   { equipment: 'adam-a7v-pair', path: 'mains', stage: 'delay', state: 'unknown', value: null, unit: 'ms', bypass_available: false },
 ] as const;
 
-/** Validate one schema-1 transparent plan and return display-only data. */
-export async function previewAdamExternalDspPlan(value: unknown): Promise<AdamExternalDspPreview> {
+/** Validate the already-parsed transparent golden fixture and return display-only data. */
+export async function previewAdamGoldenFixtureObject(value: unknown): Promise<AdamGoldenFixturePreview> {
   const plan = object(value, ROOT_KEYS);
   if (plan.format !== FORMAT || plan.schema !== 1 || plan.mode !== 'offline-preview') fail();
   const producer = object(plan.producer, ['application', 'version']);

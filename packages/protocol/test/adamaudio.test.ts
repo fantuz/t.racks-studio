@@ -2,10 +2,9 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it, vi } from 'vitest';
-import { previewAdamExternalDspPlan } from '../src/adamaudio.ts';
+import { describe, expect, it } from 'vitest';
+import * as adapter from '../src/adamaudio.ts';
 import { MODELS } from '../src/models.ts';
-import type { Transport } from '../src/session.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixturePath = join(here, 'fixtures', 'adamaudio-external-dsp-v1-transparent.json');
@@ -20,16 +19,8 @@ describe('ADAM Controller schema-1 preview boundary', () => {
       .toBe('f741a9d7e46afbf658779b19bcc75212200eca4db63e5d36f886412b68b92020');
   });
 
-  it('reproduces both digests and leaves every transport untouched', async () => {
-    const send = vi.fn();
-    const transport: Transport = {
-      kind: 'must-stay-idle',
-      send,
-      onData: vi.fn(),
-      onClose: vi.fn(),
-      close: vi.fn(),
-    };
-    const preview = await previewAdamExternalDspPlan(fixture);
+  it('reproduces both digests as a display-only golden-fixture preview', async () => {
+    const preview = await adapter.previewAdamGoldenFixtureObject(fixture);
     expect(preview).toMatchObject({
       schema: 1,
       topology: 'transparent-front-end',
@@ -44,16 +35,25 @@ describe('ADAM Controller schema-1 preview boundary', () => {
       { input: 'right', output: 2, role: 'shared-right' },
     ]);
     expect(MODELS[preview.processor].control).toBe('read-only');
-    expect(transport.kind).toBe('must-stay-idle');
-    expect(send).not.toHaveBeenCalled();
-    expect(transport.onData).not.toHaveBeenCalled();
-    expect(transport.onClose).not.toHaveBeenCalled();
-    expect(transport.close).not.toHaveBeenCalled();
   });
 
-  it('has no session, transport, command, RPC or proxy dependency', () => {
-    expect(consumerSource).not.toMatch(/from ['"]\.\/(session|commands|rpc|devices|proxy)\.ts['"]/);
+  it('exports no raw parser and rejects text or byte input', async () => {
+    expect(Object.keys(adapter).sort()).toEqual([
+      'AdamExternalDspError', 'previewAdamGoldenFixtureObject',
+    ]);
+    await expect(adapter.previewAdamGoldenFixtureObject(raw.toString('utf8')))
+      .rejects.toThrow(/invalid ADAM/);
+    await expect(adapter.previewAdamGoldenFixtureObject(new Uint8Array(raw)))
+      .rejects.toThrow(/invalid ADAM/);
+  });
+
+  it('has no device, session, transport, command, RPC, proxy or network dependency', () => {
+    expect(consumerSource).not.toMatch(/^\s*import\b/m);
+    expect(consumerSource).not.toMatch(/\bimport\s*\(|\brequire\s*\(/);
     expect(consumerSource).not.toMatch(/\b(DeviceSession|Transport|CMD|callSession)\b/);
+    expect(consumerSource).not.toMatch(
+      /\b(fetch|WebSocket|XMLHttpRequest|HIDDevice|SerialPort)\b|navigator\.(hid|serial)|globalThis\.fetch/,
+    );
   });
 
   it.each([
@@ -69,9 +69,9 @@ describe('ADAM Controller schema-1 preview boundary', () => {
     }],
     ['forged digest', (doc: Record<string, unknown>) => { doc.sha256 = '0'.repeat(64); }],
     ['active topology', (doc: Record<string, unknown>) => { doc.topology = 'active-2x4'; }],
-  ])('rejects %s without opening a transport', async (_name, mutate) => {
+  ])('rejects %s at the semantic-fixture boundary', async (_name, mutate) => {
     const changed = structuredClone(fixture) as Record<string, unknown>;
     mutate(changed);
-    await expect(previewAdamExternalDspPlan(changed)).rejects.toThrow(/invalid ADAM/);
+    await expect(adapter.previewAdamGoldenFixtureObject(changed)).rejects.toThrow(/invalid ADAM/);
   });
 });
