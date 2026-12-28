@@ -170,8 +170,8 @@ const DSP204_READS: ReadonlySet<number> = new Set([
   CMD.LOGIN, CMD.LOGOUT, CMD.PING, CMD.VERSION, CMD.ACTIVE_PRESET, CMD.PRESET_INFO,
   CMD.GET_PRESET_NAME, CMD.READ_PAGE, CMD.LOCK_STATUS, CMD.METERS,
 ]);
-const unidentifiedRequestIsSafe = (c: Command): boolean =>
-  c.data.length === 0 && [CMD.LOGIN, CMD.LOGOUT, CMD.PING, CMD.VERSION].includes(c.cmd);
+const UNIDENTIFIED_READS: ReadonlySet<number> = new Set([CMD.LOGIN, CMD.LOGOUT, CMD.PING, CMD.VERSION]);
+const unidentifiedRequestIsSafe = (c: Command): boolean => c.data.length === 0 && UNIDENTIFIED_READS.has(c.cmd);
 const dsp204ReadIsInBounds = (c: Command): boolean => {
   switch (c.cmd) {
     case CMD.LOGIN:
