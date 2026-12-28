@@ -281,8 +281,12 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       }
       case 'leveler': {
         // automatic gain: anyone sees it, an operator switches it on and off or pauses it, the admin sets it up
-        const lv = o.levelers?.get(String(deviceOf(m.key).key));
+        const d = deviceOf(m.key);
+        const lv = o.levelers?.get(String(d.key));
         if (!lv) throw new Error('requête inconnue');
+        if (m.op !== 'state' && m.op !== 'history' && d.session?.model?.control === 'read-only') {
+          throw new Error('fonction indisponible pour cet appareil en lecture seule');
+        }
         switch (m.op) {
           case 'state': return lv.state();
           case 'history': return lv.history(typeof m.value === 'number' ? m.value : undefined);

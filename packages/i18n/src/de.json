@@ -53,6 +53,8 @@
  "Administrateur": "Administrator",
  "Opérateur": "Bediener",
  "Lecture seule": "Nur lesen",
+ "Appareil disponible en lecture seule.": "Gerät ist nur lesbar verfügbar.",
+ "Fonction indisponible pour cet appareil en lecture seule.": "Diese Funktion ist für dieses schreibgeschützte Gerät nicht verfügbar.",
  "Changer d’accès (code PIN)": "Zugang wechseln (PIN)",
  "Code d’accès": "Zugangscode",
  "Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).": "Administrator-Code (alle Einstellungen) oder Bediener-Code (Lautstärken, Mutes, Preset-Abruf).",

@@ -25,7 +25,7 @@ export const EEPROM_READ_MAX = 50;
 export const EEPROM_READ_LIMIT = 250;
 /** first byte of user preset U01 in the settings memory */
 export const PRESET_RECORDS_BASE = 0x17;
-const RECORD_SIZE: Record<ModelId, number> = { dsp206: 950, dsp408: 1450 };
+const RECORD_SIZE: Record<ModelId, number> = { dsp204: 750, dsp206: 950, dsp408: 1450 };
 
 const specOf = (m: ModelId | ModelSpec): ModelSpec => (typeof m === 'string' ? MODELS[m] : m);
 

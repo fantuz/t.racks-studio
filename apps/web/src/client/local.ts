@@ -156,7 +156,7 @@ export class LocalBackend implements Backend {
   private changed = (): void => {
     for (const [key, d] of this.map) {
       const lv = this.levelers.get(key);
-      if (lv && d.session && d.state === 'online') lv.attach(d.session);
+      if (lv && d.session && d.state === 'online' && d.session.model?.control === 'read-write') lv.attach(d.session);
       else if (lv?.attached) lv.detach();
     }
     this.em.emit('devices', this.devices);
@@ -325,6 +325,10 @@ export class LocalBackend implements Backend {
   async leveler<T = unknown>(key: string, op: LevelerOp, value?: unknown): Promise<T> {
     const lv = this.levelers.get(key);
     if (!lv) throw new Error(t('appareil inconnu'));
+    const session = this.map.get(key)?.session;
+    if (op !== 'state' && op !== 'history' && session?.model?.control === 'read-only') {
+      throw new Error(t('Fonction indisponible pour cet appareil en lecture seule.'));
+    }
     switch (op) {
       case 'state': return clone(lv.state()) as T;
       case 'history': return clone(lv.history(typeof value === 'number' ? value : undefined)) as T;

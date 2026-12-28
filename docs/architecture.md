@@ -18,7 +18,7 @@ virtuel appliquent toujours les modifications de la même façon que le firmware
         └───────┬───────────┬────────────┘                    │
           TCP 9761    USB HID    RS-232 / RS-485         USB / série
                 │           │           │                     │
-          module Ethernet   └─── DSP 206 / 408 ───────────────┘
+          module Ethernet   └─── DSP 204 / 206 / 408 ─────────┘
           du DSP, ou l’émulateur du firmware
 ```
 
@@ -39,8 +39,8 @@ virtuel appliquent toujours les modifications de la même façon que le firmware
 | `commands.ts` | les commandes du firmware et leur contenu, décodage des réponses (textes, verrouillage) |
 | `meters.ts` | vumètres lus comme le logiciel Windows : niveaux, zones de couleur, compresseur et limiteur en action |
 | `codecs.ts` | valeurs brutes ↔ unités (dB, Hz, Q, ms…), mêmes formats d’affichage que le logiciel Windows |
-| `models.ts` | DSP 206 et 408 : nombre de canaux, taille et plan de la mémoire de configuration |
-| `config.ts` | configuration complète ↔ image binaire de 928 / 1448 octets, aller-retour à l’octet près |
+| `models.ts` | DSP 204, 206 et 408 : nombre de canaux, taille et plan de la mémoire de configuration ; le 204 reste protégé en lecture seule |
+| `config.ts` | configuration complète ↔ image binaire de 724 / 928 / 1448 octets, aller-retour à l’octet près ; les champs du 204 restent à qualifier avant toute écriture |
 | `state.ts` | les « actions » d’édition, les commandes qu’elles envoient et leur effet sur la configuration (liaisons, copie) |
 | `links.ts` | groupes de canaux liés, calculés comme le firmware |
 | `session.ts` | `DeviceSession` : connexion, file d’attente des commandes, lecture complète (presets compris, sans changer le son), presets, sauvegarde et restauration, verrouillage, PTS, réseau, vumètres, suivi des changements faits ailleurs |

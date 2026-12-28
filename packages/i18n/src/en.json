@@ -53,6 +53,8 @@
  "Administrateur": "Administrator",
  "Opérateur": "Operator",
  "Lecture seule": "Read only",
+ "Appareil disponible en lecture seule.": "Device available in read-only mode.",
+ "Fonction indisponible pour cet appareil en lecture seule.": "This feature is unavailable for this read-only device.",
  "Changer d’accès (code PIN)": "Change access (PIN)",
  "Code d’accès": "Access code",
  "Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).": "Administrator code (all settings) or operator code (volumes, mutes, preset recall).",

@@ -275,9 +275,10 @@ function TopBar(): React.JSX.Element {
       <div className="top-spacer" />
       {mode === 'local' && <Badge tone="muted" title={t('Le navigateur pilote directement le DSP')}>{t('Navigateur')}</Badge>}
       {sandbox && <DemoBadge />}
+      {mirror?.model?.control === 'read-only' && <Badge tone="warn">{t('Lecture seule')}</Badge>}
       {mode === 'bridge' && <ShareButton />}
       {(role !== 'admin' || pinRequired) && <RoleButton />}
-      {mirror && config && role !== 'viewer' && <HistoryButtons />}
+      {mirror && config && !mirror.readOnly && <HistoryButtons />}
     </header>
   );
 }

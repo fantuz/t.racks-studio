@@ -26,6 +26,11 @@ Thomann angebotenen Lautsprecherprozessoren **t.racks DSP 206** (2 Eingänge, 6 
 Deutsch, Englisch oder Französisch, und bietet jedes Menü, jeden Dialog und jede Einstellung des
 Windows-Editors ([wo Sie was finden](docs/parite-logiciel-windows.md), auf Französisch).
 
+Der **DSP 204** kann außerdem über die Bridge im Netzwerk erreichbar gemacht werden, während er per
+USB angeschlossen ist. Diese erste Integration ist absichtlich [schreibgeschützt](docs/dsp204.md):
+Identität, Presets, aktive Konfiguration und Pegel sind sichtbar, Einstellungen werden noch nicht
+gesendet.
+
 > [!NOTE]
 > t.racks Studio ist ein unabhängiges Projekt, das von Thomann weder entwickelt noch unterstützt
 > wird. Jeder Befehl wurde an der Firmware der Geräte geprüft, die in einem Emulator läuft, aber

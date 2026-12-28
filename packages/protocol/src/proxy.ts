@@ -138,8 +138,16 @@ export class DeviceProxy {
     if (this.session === s) return;
     this.detach();
     this.session = s;
+    const enforceCapabilities = (): void => {
+      if (s.model?.safeEepromRead !== false || !this.on) return;
+      this.on = false;
+      s.setWatch(0);
+      this.host.persist();
+      this.emit();
+    };
     s.setWatch(this.on ? PROXY_WATCH_MS : 0);
     this.offs.push(
+      s.on('snapshot', enforceCapabilities),
       s.on('found', (f) => { void this.onFound(f); }),
       s.on('external', (c) => {
         this.log.unshift(c);
@@ -173,6 +181,7 @@ export class DeviceProxy {
 
   /** Turns the mode on or off (the reference stays). */
   set(on: boolean): ProxyState {
+    if (on && this.session?.model?.safeEepromRead === false) throw new Error('mode proxy indisponible pour cet appareil en lecture seule');
     this.on = on;
     this.session?.setWatch(on ? PROXY_WATCH_MS : 0);
     if (on && this.session?.found && !this.reference) void this.onFound(this.session.found);
@@ -204,15 +213,21 @@ export class DeviceProxy {
     return this.session;
   }
 
+  private needScannable(): DeviceSession {
+    const s = this.need();
+    if (!s.model?.safeEepromRead) throw new Error('lecture complète indisponible pour cet appareil');
+    return s;
+  }
+
   /** Reads the whole device again (silently). */
   async rescan(): Promise<ProxyState> {
-    await this.need().scan();
+    await this.needScannable().scan();
     return this.state();
   }
 
   /** The state of the device now becomes the reference (read afresh first). */
   async takeReference(): Promise<ProxyState> {
-    const f = await this.need().scan();
+    const f = await this.needScannable().scan();
     if (!f) throw new Error('lecture de l’appareil impossible');
     await this.keep(f);
     return this.state();
@@ -221,6 +236,7 @@ export class DeviceProxy {
   /** Puts the reference back on the device. */
   async restore(): Promise<RestoreReport> {
     const s = this.need();
+    if (s.model?.control !== 'read-write') throw new Error('restauration indisponible pour cet appareil en lecture seule');
     if (!this.reference) throw new Error('aucun état de référence');
     if (!s.snap.model) throw new Error("l'appareil n'est pas prêt");
     let data: unknown;

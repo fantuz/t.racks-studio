@@ -30,6 +30,16 @@ export function ProxyView(): React.JSX.Element {
       </Empty>
     );
   }
+  if (mirror.model?.control === 'read-only') {
+    return (
+      <div className="page dense px-page">
+        <div className="page-head"><div><h1>{t('Mode proxy')}</h1></div></div>
+        <Card title={tm(mirror.info?.label ?? '')}>
+          <Note tone="warn">{t('Fonction indisponible pour cet appareil en lecture seule.')}</Note>
+        </Card>
+      </div>
+    );
+  }
   return (
     <div className="page dense px-page">
       <div className="page-head">

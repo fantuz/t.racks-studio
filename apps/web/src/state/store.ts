@@ -2,7 +2,7 @@
 // dialogs. A tiny external store read with useSyncExternalStore.
 
 import { useSyncExternalStore } from 'react';
-import type { DeviceConfig, DeviceInfo, Role, SessionSnapshot } from '@dsp-studio/protocol';
+import { MODELS, type DeviceConfig, type DeviceInfo, type Role, type SessionSnapshot } from '@dsp-studio/protocol';
 import { BridgeBackend, defaultBridgeUrl } from '../client/bridge.ts';
 import { LocalBackend } from '../client/local.ts';
 import { DeviceMirror } from '../client/mirror.ts';
@@ -307,10 +307,12 @@ export function useFrames(): DeviceMirror['frames'] {
 export function useCanEdit(): boolean {
   const role = useApp((s) => s.role);
   const { snap } = useDevice();
-  return role === 'admin' && snap?.status !== 'locked' && !!snap?.config;
+  const writable = snap?.model ? MODELS[snap.model].control === 'read-write' : false;
+  return role === 'admin' && snap?.status !== 'locked' && !!snap?.config && writable;
 }
 export function useCanOperate(): boolean {
   const role = useApp((s) => s.role);
   const { snap } = useDevice();
-  return (role === 'admin' || role === 'operator') && snap?.status !== 'locked' && !!snap?.config;
+  const writable = snap?.model ? MODELS[snap.model].control === 'read-write' : false;
+  return (role === 'admin' || role === 'operator') && snap?.status !== 'locked' && !!snap?.config && writable;
 }

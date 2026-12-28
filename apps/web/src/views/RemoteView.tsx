@@ -31,7 +31,7 @@ export function RemoteView(): React.JSX.Element {
     if (route.arg && route.arg !== current && devices.some((d) => d.key === route.arg)) selectDevice(route.arg);
   }, [route.arg, current, devices]);
   const { mirror, snap, config } = useDevice();
-  const operate = role !== 'viewer';
+  const operate = role !== 'viewer' && !mirror?.readOnly;
   const link = mirror?.info?.state;
 
   const changeRole = async (): Promise<void> => {

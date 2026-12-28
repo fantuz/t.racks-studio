@@ -49,7 +49,7 @@ export class Library {
 
   async save(e: Partial<LibraryEntry> & Pick<LibraryEntry, 'kind' | 'model' | 'name' | 'data'>): Promise<LibrarySummary> {
     if (!['preset', 'unit', 'scene'].includes(e.kind)) throw new Error('type invalide');
-    if (e.model !== 'dsp206' && e.model !== 'dsp408') throw new Error('modèle invalide');
+    if (e.model !== 'dsp204' && e.model !== 'dsp206' && e.model !== 'dsp408') throw new Error('modèle invalide');
     const entry: LibraryEntry = {
       id: e.id ? safeId(e.id) : randomUUID(),
       kind: e.kind, model: e.model, name: String(e.name).slice(0, 80) || 'Sans nom',

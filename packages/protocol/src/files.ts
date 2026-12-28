@@ -48,7 +48,7 @@ export function detectEditorFile(bytes: ArrayLike<number>): ModelSpec | undefine
   if (bytes.length < MAGIC_LEN) return undefined;
   let magic = '';
   for (let i = 0; i < MAGIC_LEN; i++) magic += String.fromCharCode(bytes[i]);
-  return Object.values(MODELS).find((m) => m.fileMagic === magic);
+  return Object.values(MODELS).find((m) => m.fileMagic !== null && m.fileMagic === magic);
 }
 
 function checkMagic(bytes: ArrayLike<number>, m: ModelSpec, kind: string): void {
@@ -72,10 +72,12 @@ export function prsSize(model: ModelId | ModelSpec): number {
 
 export function encodePrs(cfg: DeviceConfig): Uint8Array {
   const m = MODELS[cfg.model];
+  const magic = m.fileMagic;
+  if (!magic) throw new FileFormatError(`Le format .prs du ${m.name} n'est pas encore validé.`);
   const img = serializeConfig(cfg);
   const r = prsRange(m);
   const out = new Uint8Array(prsSize(m));
-  out.set(ascii(m.fileMagic), 0);
+  out.set(ascii(magic), 0);
   out.set(img.subarray(r.from, r.to), MAGIC_LEN);
   out.set(CRLF, out.length - 2);
   return out;
@@ -146,9 +148,11 @@ export function untSize(model: ModelId | ModelSpec): number {
 
 export function encodeUnt(u: UnitFile): Uint8Array {
   const m = MODELS[u.model];
+  const magic = m.fileMagic;
+  if (!magic) throw new FileFormatError(`Le format .unt du ${m.name} n'est pas encore validé.`);
   const rec = unitRecordSize(m);
   const out = new Uint8Array(untSize(m));
-  out.set(ascii(m.fileMagic), 0);
+  out.set(ascii(magic), 0);
   out.set(decodeUnitSystem(u.system.raw).raw, MAGIC_LEN);
   let o = MAGIC_LEN + UNIT_SYSTEM_BYTES;
   for (let s = 0; s < m.userPresets; s++) {

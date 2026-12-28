@@ -165,7 +165,7 @@ export function DjView(): React.JSX.Element {
             </p>
             {st.limiting && <p className="dj-line dj-warn"><Icon name="warning" /><span>{t('Le limiteur d’une sortie travaille.')}</span></p>}
           </div>
-          {mirror && role !== 'viewer' && <LevelPause mirror={mirror} st={st} countdown={false} />}
+          {mirror && role !== 'viewer' && !mirror.readOnly && <LevelPause mirror={mirror} st={st} countdown={false} />}
         </footer>
       )}
     </div>

@@ -26,6 +26,10 @@ It runs in the browser of any screen on the network, in English, French or Germa
 menu, dialog and setting of the Windows editor ([where to find each one](docs/parite-logiciel-windows.md),
 in French).
 
+The **DSP 204** can also be exposed on the network through the bridge while connected by USB. This
+first integration is intentionally [read-only](docs/dsp204.md): identification, presets, live
+configuration and meters are visible, but no setting or system command is sent yet.
+
 > [!NOTE]
 > t.racks Studio is an independent project, not made or endorsed by Thomann. Every command has been
 > checked against the devices’ own firmware, running in an emulator, but not on a real unit yet. If

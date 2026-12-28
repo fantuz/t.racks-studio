@@ -2,15 +2,19 @@
 // Every offset below was measured on the real firmware (v1.04) running in the emulator: each
 // set-command was applied, the config dumped with 0x27 and diffed (see emulator/tools/mapper.py).
 
-export type ModelId = 'dsp206' | 'dsp408';
+export type ModelId = 'dsp204' | 'dsp206' | 'dsp408';
 
 export interface ModelSpec {
   id: ModelId;
   name: string;
   /** prefix of the 0x13 version string, e.g. "DSP206 V0104P" */
   versionPrefix: string;
-  /** magic that starts the editor's .prs / .unt files */
-  fileMagic: string;
+  /** magic that starts the editor's .prs / .unt files; null until that format is proven */
+  fileMagic: string | null;
+  /** whether parameter/preset/system writes have been validated for this model */
+  control: 'read-only' | 'read-write';
+  /** whether command 0x19 and the settings-memory layout are safe to use */
+  safeEepromRead: boolean;
   inputs: number;
   outputs: number;
   inPeqBands: number;
@@ -30,11 +34,15 @@ const IN_BLOCK = 0x8c;
 const outBlock = (nin: number): number => 96 + 2 * nin;
 const sizeOf = (nin: number, nout: number): number => 0x10 + nin * IN_BLOCK + nout * outBlock(nin) + 16 + 2 * (nin + nout);
 
-function spec(id: ModelId, nin: number, nout: number, presets: number): ModelSpec {
+function spec(
+  id: ModelId, nin: number, nout: number, presets: number,
+  o: Pick<ModelSpec, 'control' | 'safeEepromRead'> & { fileMagic?: string | null },
+): ModelSpec {
   const configSize = sizeOf(nin, nout);
-  const n = id === 'dsp206' ? '206' : '408';
+  const n = id.slice(3);
   return {
-    id, name: `DSP ${n}`, versionPrefix: `DSP${n}`, fileMagic: `***DSP${n}V010***`,
+    id, name: `DSP ${n}`, versionPrefix: `DSP${n}`, fileMagic: o.fileMagic ?? null,
+    control: o.control, safeEepromRead: o.safeEepromRead,
     inputs: nin, outputs: nout, inPeqBands: 8, outPeqBands: 9, geqBands: 31, userPresets: presets,
     configSize, pageSize: PAGE, pages: Math.ceil(configSize / PAGE),
     inputLabels: Array.from({ length: nin }, (_, i) => 'In' + String.fromCharCode(65 + i)),
@@ -43,8 +51,11 @@ function spec(id: ModelId, nin: number, nout: number, presets: number): ModelSpe
 }
 
 export const MODELS: Record<ModelId, ModelSpec> = {
-  dsp206: spec('dsp206', 2, 6, 20), // 928 bytes, 19 pages
-  dsp408: spec('dsp408', 4, 8, 20), // 1448 bytes, 29 pages
+  // DSP204 V1.04P was measured over USB: 2 x 4, 724 bytes, 15 pages and 20 user presets.
+  // It deliberately remains read-only until its setting opcodes and EEPROM reads are validated.
+  dsp204: spec('dsp204', 2, 4, 20, { control: 'read-only', safeEepromRead: false }),
+  dsp206: spec('dsp206', 2, 6, 20, { control: 'read-write', safeEepromRead: true, fileMagic: '***DSP206V010***' }), // 928 bytes, 19 pages
+  dsp408: spec('dsp408', 4, 8, 20, { control: 'read-write', safeEepromRead: true, fileMagic: '***DSP408V010***' }), // 1448 bytes, 29 pages
 };
 
 export function modelFromVersion(version: string): ModelSpec | undefined {

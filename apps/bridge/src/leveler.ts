@@ -88,7 +88,7 @@ export class Levelers extends EventEmitter {
         lv.onState((st) => this.emit('state', key, st));
         this.map.set(key, lv);
       }
-      if (d.session && d.state === 'online') lv.attach(d.session);
+      if (d.session && d.state === 'online' && d.session.model?.control === 'read-write') lv.attach(d.session);
       else if (lv.attached) lv.detach();
     }
     for (const [key, lv] of this.map) {
