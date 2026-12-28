@@ -16,7 +16,7 @@ import { Hub, type SavedDevice } from './hub.ts';
 import { Levelers } from './leveler.ts';
 import { Library } from './library.ts';
 import { lanUrls } from './net.ts';
-import { BRIDGE_VERSION, sandboxOf, startServer } from './server.ts';
+import { BRIDGE_VERSION, isLoopbackHost, isWildcardHost, sandboxOf, startServer } from './server.ts';
 
 // messages in the language of the system (LANG=de_DE.UTF-8...), English by default
 setLang(pickLang([process.env.LC_ALL, process.env.LC_MESSAGES, process.env.LANG, Intl.DateTimeFormat().resolvedOptions().locale]));
@@ -29,17 +29,19 @@ Les DSP s’ajoutent et se connectent depuis l’interface ; le pont les mémori
 
 Options :
   --port n                    port HTTP (8080 par défaut, ou variable PORT)
-  --host adresse              adresse d’écoute (0.0.0.0 par défaut : tout le réseau local)
-  --pin code                  code administrateur (sinon tout le monde est administrateur),
-                              ou variable DSP_STUDIO_PIN
-  --operator-pin code         code opérateur : volumes, mutes et rappel de presets seulement,
-                              ou variable DSP_STUDIO_OPERATOR_PIN
+  --host adresse              adresse d’écoute (127.0.0.1 par défaut : cet ordinateur seulement)
+  --pin code                  code administrateur local (sinon tout le monde est administrateur) ;
+                              pour le réseau, utiliser DSP_STUDIO_PIN
+  --operator-pin code         code opérateur local : volumes, mutes et rappel de presets ;
+                              pour le réseau, utiliser DSP_STUDIO_OPERATOR_PIN
   --data dossier              appareils mémorisés et bibliothèque (~/.dsp-studio par défaut,
                               ou variable DSP_STUDIO_DATA)
   --web dossier               interface web compilée (apps/web/dist par défaut)
   --cert fichier --key fichier
                               HTTPS (application installable, USB et série du navigateur)
-  --allow-origin url          autorise une interface hébergée ailleurs (répétable, * = toutes)
+  --allow-origin url          autorise une origine HTTPS exacte hébergée ailleurs (répétable)
+  --read-only                 bloque toute modification, même pour l’administrateur,
+                              ou variable DSP_STUDIO_READ_ONLY=1
   --sandbox                   instance de démonstration ouverte à tous : seuls les appareils
                               mémorisés au démarrage et les DSP de démo sont accessibles,
                               ou variable DSP_STUDIO_SANDBOX=1
@@ -51,6 +53,8 @@ interface Args {
   cert?: string; key?: string; allowOrigins: string[]; quiet: boolean;
   /** demo instance open to anyone (see Sandbox in server.ts) */
   sandbox: boolean;
+  /** server-wide immutable mode; device and library writes are rejected */
+  readOnly: boolean;
 }
 
 function fail(msg: string): never {
@@ -62,11 +66,14 @@ export function parseArgs(argv: string[]): Args {
   const here = dirname(fileURLToPath(import.meta.url));
   const defWeb = resolve(here, '../../web/dist');
   const a: Args = {
-    port: Number(process.env.PORT) || 8080, host: '0.0.0.0', web: existsSync(defWeb) ? defWeb : null,
+    port: Number(process.env.PORT) || 8080, host: '127.0.0.1', web: existsSync(defWeb) ? defWeb : null,
     data: process.env.DSP_STUDIO_DATA || join(os.homedir(), '.dsp-studio'), allowOrigins: [], quiet: false,
     pin: process.env.DSP_STUDIO_PIN || undefined, operatorPin: process.env.DSP_STUDIO_OPERATOR_PIN || undefined,
     sandbox: /^(1|true|yes|on)$/i.test(process.env.DSP_STUDIO_SANDBOX ?? ''),
+    readOnly: /^(1|true|yes|on)$/i.test(process.env.DSP_STUDIO_READ_ONLY ?? ''),
   };
+  let pinInArgv = false;
+  let operatorPinInArgv = false;
   const value = (i: number, name: string): string => {
     const v = argv[i + 1];
     if (v === undefined || v.startsWith('--')) fail(t('{0} attend une valeur', name));
@@ -81,11 +88,12 @@ export function parseArgs(argv: string[]): Args {
       case '--host': a.host = value(i, k); i++; break;
       case '--web': a.web = resolve(value(i, k)); i++; break;
       case '--data': a.data = resolve(value(i, k)); i++; break;
-      case '--pin': a.pin = value(i, k); i++; break;
-      case '--operator-pin': a.operatorPin = value(i, k); i++; break;
+      case '--pin': pinInArgv = true; a.pin = value(i, k); i++; break;
+      case '--operator-pin': operatorPinInArgv = true; a.operatorPin = value(i, k); i++; break;
       case '--cert': a.cert = value(i, k); i++; break;
       case '--key': a.key = value(i, k); i++; break;
       case '--allow-origin': a.allowOrigins.push(value(i, k).replace(/\/+$/, '')); i++; break;
+      case '--read-only': a.readOnly = true; break;
       case '--quiet': a.quiet = true; break;
       case '--sandbox': a.sandbox = true; break;
       case '--demo': case '--tcp': case '--usb': case '--serial':
@@ -96,6 +104,27 @@ export function parseArgs(argv: string[]): Args {
   }
   if ((a.cert && !a.key) || (!a.cert && a.key)) fail(t('--cert et --key vont ensemble'));
   if (a.pin && a.operatorPin && a.pin === a.operatorPin) fail(t('les codes administrateur et opérateur doivent être différents'));
+  for (const origin of a.allowOrigins) {
+    if (origin === '*') fail(t('--allow-origin * est interdit'));
+    try {
+      const u = new URL(origin);
+      if (!/^https?:$/.test(u.protocol) || u.origin !== origin || u.username || u.password) throw new Error();
+    } catch { fail(t('origine autorisée invalide : {0}', origin)); }
+  }
+  if (isWildcardHost(a.host)) fail(t('une adresse d’écoute générique est interdite ; choisissez une adresse précise'));
+  if (!isLoopbackHost(a.host)) {
+    const strong = (p: string | undefined): boolean => !!p && /^[\x21-\x7e]{12,128}$/.test(p);
+    if (pinInArgv || operatorPinInArgv) {
+      fail(t('les codes d’une écoute réseau doivent venir des variables d’environnement, pas de la ligne de commande'));
+    }
+    if (!a.cert || !a.key) fail(t('une écoute réseau exige --cert et --key'));
+    if (!strong(a.pin) || !strong(a.operatorPin)) {
+      fail(t('une écoute réseau exige deux codes distincts de 12 caractères ou plus'));
+    }
+    if (a.allowOrigins.some((origin) => !origin.startsWith('https://'))) {
+      fail(t('une écoute réseau HTTPS n’accepte que des origines HTTPS'));
+    }
+  }
   return a;
 }
 
@@ -128,6 +157,10 @@ const STATE_TEXT: Record<string, string> = {
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
+  const hasAccessCodes = !!(args.pin || args.operatorPin);
+  // Do not leave inherited access codes available to subprocesses started later in this process.
+  delete process.env.DSP_STUDIO_PIN;
+  delete process.env.DSP_STUDIO_OPERATOR_PIN;
   const log = (m: string): void => { if (!args.quiet) console.log(`[${new Date().toLocaleTimeString(locale())}] ${tm(m)}`); };
   const library = new Library(join(args.data, 'library'));
   await library.init();
@@ -164,12 +197,16 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   const tls = args.cert && args.key ? { cert: await readFile(args.cert), key: await readFile(args.key) } : undefined;
   const server = await startServer({
     port: args.port, host: args.host, webDir: args.web, library, hub, levelers, tls, allowOrigins: args.allowOrigins,
-    pins: { admin: args.pin, operator: args.operatorPin }, sandbox, onDevicesChanged: persist, log,
+    pins: { admin: args.pin, operator: args.operatorPin }, sandbox, readOnly: args.readOnly,
+    onDevicesChanged: persist, log,
   }).catch((e: NodeJS.ErrnoException) => {
     if (e.code === 'EADDRINUSE') fail(t('le port {0} est déjà utilisé (essayez --port 8081)', args.port));
     if (e.code === 'EACCES') fail(t('le port {0} demande des droits supplémentaires (voir docs/raspberry-pi.md)', args.port));
     throw e;
   });
+  // startServer retains only per-start salted derivations.
+  args.pin = undefined;
+  args.operatorPin = undefined;
 
   const states = new Map<string, string>();
   hub.on('devices', (list: ReturnType<Hub['list']>) => {
@@ -183,10 +220,11 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   for (const u of lanUrls(args.port, args.host, !!tls)) console.log(`  ${u}`);
   if (!args.web) console.log('  ' + t('(interface web non compilée : lancez « npm run build », l’API reste disponible)'));
   if (sandbox) console.log('  ' + t('Instance de démonstration : seuls les appareils mémorisés et les DSP de démo sont accessibles.'));
-  else if (!args.pin && !args.operatorPin) console.log('  ' + t('Aucun code défini : toute personne du réseau peut tout régler (--pin pour protéger).'));
+  else if (!hasAccessCodes) console.log('  ' + t('Accès local sans code ; aucune écoute réseau n’est active.'));
+  if (args.readOnly) console.log('  ' + t('Mode lecture seule : toute modification est bloquée.'));
   console.log('  ' + t('Données : {0}', args.data));
   // proxy mode: the relay of an installed DSP picks up where it was (power cut, restart of the Pi)
-  const relayed = sandbox ? [] : [...hub.devices.values()].filter((d) => d.proxy.on && d.wanted);
+  const relayed = sandbox || args.readOnly ? [] : [...hub.devices.values()].filter((d) => d.proxy.on && d.wanted);
   if (hub.devices.size === 0) console.log('  ' + t('Aucun appareil mémorisé : ajoutez-en depuis l’interface (Connexion).'));
   else {
     const rest = [...hub.devices.values()].filter((d) => !relayed.includes(d));

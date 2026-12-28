@@ -7,9 +7,9 @@ import { join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState } from '@dsp-studio/protocol';
-import { Hub } from '../src/hub.ts';
+import { Hub, type DeviceInfo } from '../src/hub.ts';
 import { Library } from '../src/library.ts';
-import { originAllowed, sandboxOf, startServer } from '../src/server.ts';
+import { hostAllowed, originAllowed, sandboxOf, startServer } from '../src/server.ts';
 import { loadSaved, parseArgs } from '../src/main.ts';
 
 type Msg = Record<string, unknown> & { t: string };
@@ -19,15 +19,21 @@ class TestClient {
   msgs: Msg[] = [];
   private rid = 0;
   private waiters: { f: (m: Msg) => boolean; res: (m: Msg) => void }[] = [];
-  constructor(url: string, origin?: string) {
-    this.ws = new WebSocket(url, origin ? { origin } : undefined);
+  constructor(url: string, origin?: string, host?: string) {
+    this.ws = new WebSocket(url, {
+      ...(origin ? { origin } : {}),
+      ...(host ? { headers: { Host: host } } : {}),
+    });
     this.ws.on('message', (raw) => {
       const m = JSON.parse(String(raw)) as Msg;
       this.msgs.push(m);
       for (const w of [...this.waiters]) if (w.f(m)) { this.waiters.splice(this.waiters.indexOf(w), 1); w.res(m); }
     });
   }
-  open(): Promise<void> { return new Promise((res, rej) => { this.ws.once('open', () => res()); this.ws.once('error', rej); }); }
+  open(): Promise<void> {
+    if (this.ws.readyState === WebSocket.OPEN) return Promise.resolve();
+    return new Promise((res, rej) => { this.ws.once('open', () => res()); this.ws.once('error', rej); });
+  }
   wait(f: (m: Msg) => boolean, ms = 3000): Promise<Msg> {
     const found = this.msgs.find(f);
     if (found) return Promise.resolve(found);
@@ -85,9 +91,9 @@ describe('bridge server (open access)', () => {
   });
 
   it('serves the web app with an SPA fallback and the health endpoint', async () => {
-    const h = await (await fetch(`${base}/api/health`)).json() as { ok: boolean; devices: { key: string }[] };
-    expect(h.ok).toBe(true);
-    expect(h.devices.map((d) => d.key)).toContain(KEY);
+    const h = await (await fetch(`${base}/api/health`)).json();
+    expect(h).toMatchObject({ ok: true, version: '0.1.0', readOnly: false, clients: 0 });
+    expect(h).not.toHaveProperty('devices');
     const idx = await fetch(`${base}/`);
     expect(await idx.text()).toContain('t.racks Studio');
     const js = await fetch(`${base}/assets/app.js`);
@@ -185,11 +191,18 @@ describe('bridge server (open access)', () => {
   it('refuses web pages from other origins', async () => {
     const c = new TestClient(url, 'https://evil.example');
     await expect(c.open()).rejects.toThrow();
-    expect(originAllowed(undefined, 'x')).toBe(true);
-    expect(originAllowed('http://192.168.1.5:8080', '192.168.1.5:8080')).toBe(true);
-    expect(originAllowed('http://localhost:5173', '192.168.1.5:8080')).toBe(true);
-    expect(originAllowed('https://evil.example', '192.168.1.5:8080')).toBe(false);
-    expect(originAllowed('https://ad.github.io', '192.168.1.5:8080', ['https://ad.github.io'])).toBe(true);
+    const badHost = new TestClient(url, undefined, 'evil.example');
+    await expect(badHost.open()).rejects.toThrow();
+    expect(originAllowed(undefined, ['http://127.0.0.1:8080'])).toBe(false);
+    expect(originAllowed(undefined, ['http://127.0.0.1:8080'], [], true)).toBe(true);
+    expect(originAllowed('http://192.168.1.5:8080', ['http://192.168.1.5:8080'])).toBe(true);
+    expect(originAllowed('http://localhost:5173', ['http://192.168.1.5:8080'])).toBe(false);
+    expect(originAllowed('https://evil.example', ['http://192.168.1.5:8080'])).toBe(false);
+    expect(originAllowed('https://ad.github.io', ['http://192.168.1.5:8080'], ['https://ad.github.io'])).toBe(true);
+    expect(originAllowed('https://evil.example', ['http://192.168.1.5:8080'], ['*'])).toBe(false);
+    expect(hostAllowed('192.168.1.5:8080', ['192.168.1.5:8080'])).toBe(true);
+    expect(hostAllowed('evil.example', ['192.168.1.5:8080'])).toBe(false);
+    expect(hostAllowed(undefined, ['192.168.1.5:8080'])).toBe(false);
   });
 });
 
@@ -205,10 +218,19 @@ describe('bridge server (PIN roles)', () => {
     const library = new Library(join(dir, 'lib'));
     await library.init();
     hub = new Hub();
-    hub.add({ kind: 'demo', model: 'dsp408' });
-    server = await startServer({ port: 0, host: '127.0.0.1', webDir: null, library, hub, pins: { admin: '4321', operator: '1111' }, log: () => {} });
+    const d = hub.add({ kind: 'demo', model: 'dsp408' });
+    d.proxy.reference = { id: 'secret-library-id', name: 'Secret reference', savedAt: new Date(0).toISOString() };
+    hub.add({ kind: 'usb', path: '\\\\?\\hid#secret' }, 'USB secret', false);
+    hub.add({ kind: 'serial', path: 'COM99', baud: 115200 }, 'Serial secret', false);
+    const pins = { admin: '4321', operator: '1111' };
+    const options = { port: 0, host: '127.0.0.1', webDir: null, library, hub, pins, log: () => {} };
+    server = await startServer(options);
+    expect(options.pins).toBeUndefined();
+    pins.admin = 'discarded'; pins.operator = 'discarded'; // verification uses the salted derivations
     url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/ws`;
     await waitOnline(hub, KEY);
+    await d.session!.readSystem();
+    Object.assign(d.session!.snap.system!, { lockPassword: 'lock-secret', ptsPassword: 'pts-secret' });
   });
   afterAll(async () => {
     server.close();
@@ -220,13 +242,26 @@ describe('bridge server (PIN roles)', () => {
     const v = new TestClient(url);
     await v.open();
     expect((await v.wait((m) => m.t === 'welcome')).pinRequired).toBe(true);
-    expect((await v.req({ t: 'hello' })).value).toMatchObject({ role: 'viewer' });
-    expect(await v.req({ t: 'subscribe', key: KEY })).toMatchObject({ ok: true });
+    const viewerHello = (await v.req({ t: 'hello' })).value as { role: string; devices: DeviceInfo[] };
+    expect(viewerHello).toMatchObject({ role: 'viewer' });
+    expect(viewerHello.devices.find((d) => d.label === 'USB secret')?.spec).not.toHaveProperty('path');
+    expect(viewerHello.devices.find((d) => d.label === 'Serial secret')?.spec).toMatchObject({ path: '[redacted]' });
+    const viewerSub = await v.req({ t: 'subscribe', key: KEY });
+    expect(viewerSub).toMatchObject({ ok: true, value: { proxy: { reference: null }, snap: { system: { deviceId: 1 } } } });
+    expect((viewerSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('raw');
+    expect((viewerSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('lockPassword');
+    expect((viewerSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('ptsPassword');
+    expect(await v.req({ t: 'subscribe', key: KEY, debug: true })).toMatchObject({ ok: false, error: 'action réservée à l’administrateur' });
+    expect(await v.req({ t: 'ports' })).toMatchObject({ ok: false, error: 'action réservée à l’administrateur' });
+    expect(await v.req({ t: 'library.list' })).toMatchObject({ ok: false, error: 'action réservée à l’administrateur' });
     expect(await v.req({ t: 'action', key: KEY, action: { t: 'mute', ch: 0, on: true } })).toMatchObject({ ok: false, error: 'action non autorisée pour ce rôle' });
 
     const o = new TestClient(url);
     await o.open();
     expect((await o.req({ t: 'hello', pin: '1111' })).value).toMatchObject({ role: 'operator' });
+    const operatorSub = await o.req({ t: 'subscribe', key: KEY });
+    expect((operatorSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('raw');
+    expect((operatorSub.value as { snap: { system: unknown } }).snap.system).not.toHaveProperty('lockPassword');
     expect(await o.req({ t: 'action', key: KEY, action: { t: 'gain', ch: 4, raw: 200 } })).toMatchObject({ ok: true });
     expect(await o.req({ t: 'action', key: KEY, action: { t: 'phase', ch: 4, inv: true } })).toMatchObject({ ok: false });
     expect(await o.req({ t: 'call', key: KEY, method: 'loadPreset', args: [0] })).toMatchObject({ ok: true });
@@ -235,6 +270,31 @@ describe('bridge server (PIN roles)', () => {
 
     const a = new TestClient(url);
     await a.open();
+    const adminHello = (await a.req({ t: 'hello', pin: '4321' })).value as { role: string; devices: DeviceInfo[] };
+    expect(adminHello).toMatchObject({ role: 'admin' });
+    expect(adminHello.devices.find((d) => d.label === 'USB secret')?.spec).toMatchObject({ path: '\\\\?\\hid#secret' });
+    expect(adminHello.devices.find((d) => d.label === 'Serial secret')?.spec).toMatchObject({ path: 'COM99' });
+    const adminSub = await a.req({ t: 'subscribe', key: KEY, debug: true });
+    expect(adminSub).toMatchObject({
+      ok: true, value: { proxy: { reference: { id: 'secret-library-id' } } },
+    });
+    expect((adminSub.value as { snap: { system: unknown } }).snap.system).toHaveProperty('raw');
+    expect((adminSub.value as { snap: { system: unknown } }).snap.system).toHaveProperty('lockPassword', 'lock-secret');
+    expect(await a.req({ t: 'library.list' })).toMatchObject({ ok: true });
+    hub.emit('snapshot', KEY, hub.get(KEY)!.snapshot()!);
+    const redacted = (m: Msg): boolean => {
+      const system = (m.snap as { system?: Record<string, unknown> } | undefined)?.system;
+      return m.t === 'snapshot' && !!system && !Object.hasOwn(system, 'raw') && !Object.hasOwn(system, 'lockPassword');
+    };
+    await expect(v.wait(redacted)).resolves.toMatchObject({ t: 'snapshot' });
+    await expect(o.wait(redacted)).resolves.toMatchObject({ t: 'snapshot' });
+    await expect(a.wait((m) => m.t === 'snapshot' && Object.hasOwn((m.snap as { system: object }).system, 'raw'))).resolves.toMatchObject({ t: 'snapshot' });
+    hub.emit('frame', KEY, { dir: 'rx', hex: 'aa', t: 1 });
+    await expect(a.wait((m) => m.t === 'frame' && m.hex === 'aa')).resolves.toMatchObject({ hex: 'aa' });
+    expect((await a.req({ t: 'hello' })).value).toMatchObject({ role: 'viewer' });
+    await expect(a.wait(redacted)).resolves.toMatchObject({ t: 'snapshot' });
+    hub.emit('frame', KEY, { dir: 'rx', hex: 'bb', t: 2 });
+    await expect(a.wait((m) => m.t === 'frame' && m.hex === 'bb', 100)).rejects.toThrow('timeout');
     expect((await a.req({ t: 'hello', pin: '4321' })).value).toMatchObject({ role: 'admin' });
     expect(await a.req({ t: 'action', key: KEY, action: { t: 'phase', ch: 4, inv: true } })).toMatchObject({ ok: true });
     v.close(); o.close(); a.close();
@@ -246,6 +306,99 @@ describe('bridge server (PIN roles)', () => {
     for (let i = 0; i < 5; i++) expect(await c.req({ t: 'hello', pin: '0000' })).toMatchObject({ ok: false, error: 'code incorrect' });
     expect(await c.req({ t: 'hello', pin: '4321' })).toMatchObject({ ok: false, error: 'trop de codes erronés, réessayez dans une minute' });
     c.close();
+  });
+});
+
+describe('bridge server (read-only boundary)', () => {
+  it('rejects unsafe direct listener options before binding', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-preflight-'));
+    const library = new Library(join(dir, 'lib'));
+    await library.init();
+    const hub = new Hub();
+    const options = { port: 0, webDir: null, library, hub, log: () => {} };
+    try {
+      expect(() => startServer({ ...options, host: '0.0.0.0' })).toThrow('adresse d’écoute générique interdite');
+      expect(() => startServer({ ...options, host: '0:0:0:0:0:0:0:0' })).toThrow('adresse d’écoute générique interdite');
+      expect(() => startServer({ ...options, host: '127.0.0.1', allowOrigins: ['*'] })).toThrow('origine autorisée invalide');
+      expect(() => startServer({ ...options, host: '192.0.2.10' })).toThrow('TLS requis');
+    } finally {
+      await hub.close(); await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks every persistent or device write even for an administrator', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-ro-'));
+    const library = new Library(join(dir, 'lib'));
+    await library.init();
+    const hub = new Hub();
+    const d = hub.add({ kind: 'demo', model: 'dsp408' });
+    d.proxy.on = true; // a remembered relay must not keep its autonomous writer in this mode
+    const server = await startServer({
+      port: 0, host: '127.0.0.1', webDir: null, library, hub, readOnly: true, log: () => {},
+    });
+    const c = new TestClient(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/ws`);
+    let offFrames = (): void => {};
+    try {
+      await waitOnline(hub, d.key);
+      const loadPresetFrames: string[] = [];
+      offFrames = d.session!.on('frame', (f) => {
+        if (f.dir === 'tx' && Number.parseInt(f.hex.slice(0, 2), 16) === CMD.LOAD_PRESET) loadPresetFrames.push(f.hex);
+      });
+      await c.open();
+      expect((await c.req({ t: 'hello' })).value).toMatchObject({ role: 'admin', readOnly: true });
+      expect(d.proxy.on).toBe(false);
+      const before = d.session!.config!.inputs[0].gain;
+      const denied = { ok: false, error: 'mode lecture seule : modification interdite' };
+      expect(await c.req({ t: 'action', key: d.key, action: { t: 'gain', ch: 0, raw: 250 } })).toMatchObject(denied);
+      expect(await c.req({ t: 'call', key: d.key, method: 'loadPreset', args: [0] })).toMatchObject(denied);
+      expect(await c.req({ t: 'call', key: d.key, method: 'readAllPresets' })).toMatchObject(denied);
+      expect(await c.req({ t: 'call', key: d.key, method: 'downloadUnit' })).toMatchObject(denied);
+      expect(await c.req({ t: 'rename', key: d.key, label: 'changed' })).toMatchObject(denied);
+      expect(await c.req({ t: 'library.save', entry: { kind: 'preset', model: 'dsp408', name: 'x', data: {} } })).toMatchObject(denied);
+      expect(await c.req({ t: 'subscribe', key: d.key })).toMatchObject({ ok: true });
+      expect(d.session!.config!.inputs[0].gain).toBe(before);
+      expect(loadPresetFrames).toEqual([]);
+      const health = await (await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/health`)).json();
+      expect(health).toMatchObject({ ok: true, version: '0.1.0', readOnly: true, clients: 1 });
+      expect(health).not.toHaveProperty('devices');
+    } finally {
+      offFrames(); c.close(); server.close(); await hub.close(); await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('inherits the DSP204 model capability even when the server is otherwise writable', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-204-ro-'));
+    const library = new Library(join(dir, 'lib'));
+    await library.init();
+    const hub = new Hub();
+    const d = hub.add({ kind: 'demo', model: 'dsp204' });
+    const server = await startServer({ port: 0, host: '127.0.0.1', webDir: null, library, hub, log: () => {} });
+    const c = new TestClient(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/ws`);
+    let offFrames = (): void => {};
+    try {
+      await waitOnline(hub, d.key);
+      const loadPresetFrames: string[] = [];
+      offFrames = d.session!.on('frame', (f) => {
+        if (f.dir === 'tx' && Number.parseInt(f.hex.slice(0, 2), 16) === CMD.LOAD_PRESET) loadPresetFrames.push(f.hex);
+      });
+      await c.open(); await c.req({ t: 'hello' });
+      expect(await c.req({ t: 'action', key: d.key, action: { t: 'gain', ch: 0, raw: 250 } })).toMatchObject({
+        ok: false, error: 'mode lecture seule : modification interdite',
+      });
+      expect(await c.req({ t: 'call', key: d.key, method: 'loadPreset', args: [0] })).toMatchObject({
+        ok: false, error: 'mode lecture seule : modification interdite',
+      });
+      expect(await c.req({ t: 'call', key: d.key, method: 'readAllPresets' })).toMatchObject({
+        ok: false, error: 'mode lecture seule : modification interdite',
+      });
+      expect(await c.req({ t: 'call', key: d.key, method: 'downloadUnit' })).toMatchObject({
+        ok: false, error: 'mode lecture seule : modification interdite',
+      });
+      expect(loadPresetFrames).toEqual([]);
+      expect(await c.req({ t: 'subscribe', key: d.key })).toMatchObject({ ok: true });
+    } finally {
+      offFrames(); c.close(); server.close(); await hub.close(); await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -335,15 +488,17 @@ describe('bridge server (demo instance open to anyone)', () => {
     c.close();
   });
 
-  it('counts the screens open now and since the start', async () => {
-    const health = async (): Promise<{ clients: number; connections: number }> => (await (await fetch(`${base}/api/health`)).json()) as { clients: number; connections: number };
-    const before = (await health()).connections;
+  it('keeps unauthenticated health free of device details while counting screens', async () => {
+    const health = async (): Promise<Record<string, unknown>> => (await (await fetch(`${base}/api/health`)).json()) as Record<string, unknown>;
+    const before = await health();
+    const connections = Number(before.connections);
+    expect(before).not.toHaveProperty('devices');
     const c = new TestClient(url);
     await c.open();
     await c.wait((m) => m.t === 'welcome');
-    expect(await health()).toMatchObject({ clients: 1, connections: before + 1 });
+    expect(await health()).toMatchObject({ clients: 1, connections: connections + 1 });
     c.close();
-    await vi.waitFor(async () => expect(await health()).toMatchObject({ clients: 0, connections: before + 1 }));
+    await vi.waitFor(async () => expect(await health()).toMatchObject({ clients: 0, connections: connections + 1 }));
   });
 
   it('disconnects the DSPs once nobody is left, so the emulators rest', async () => {
@@ -398,6 +553,8 @@ describe('command line', () => {
     expect(a).toMatchObject({ port: 9090, pin: '1234', operatorPin: '5678', data: resolve('/tmp/tracks-test'), quiet: true });
     process.env.DSP_STUDIO_PIN = '9999';
     try { expect(parseArgs([]).pin).toBe('9999'); } finally { delete process.env.DSP_STUDIO_PIN; }
+    expect(parseArgs([]).host).toBe('127.0.0.1');
+    expect(parseArgs(['--read-only']).readOnly).toBe(true);
   });
 
   it('opens a demo instance to anyone with --sandbox or DSP_STUDIO_SANDBOX', () => {
@@ -414,6 +571,32 @@ describe('command line', () => {
       for (const opt of ['--demo', '--tcp', '--usb', '--serial']) expect(() => parseArgs([opt, 'x'])).toThrow('exit 2');
       expect(String(err.mock.calls[0][0])).toContain('--demo');
     } finally { exit.mockRestore(); err.mockRestore(); }
+  });
+
+  it('fails closed before exposing a LAN listener', () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation(((code: number) => { throw new Error(`exit ${code}`); }) as never);
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(() => parseArgs(['--host', '0.0.0.0'])).toThrow('exit 2');
+      expect(() => parseArgs(['--host', '0:0:0:0:0:0:0:0'])).toThrow('exit 2');
+      expect(() => parseArgs(['--host', '192.0.2.10'])).toThrow('exit 2');
+      expect(() => parseArgs(['--host', '192.0.2.10', '--cert', 'c', '--key', 'k', '--pin', 'short', '--operator-pin', 'also-short'])).toThrow('exit 2');
+      expect(() => parseArgs([
+        '--host', '192.0.2.10', '--cert', 'c', '--key', 'k',
+        '--pin', 'admin-secret-123', '--operator-pin', 'operator-secret-456',
+      ])).toThrow('exit 2');
+      expect(() => parseArgs(['--allow-origin', '*'])).toThrow('exit 2');
+      expect(() => parseArgs(['--allow-origin', 'https://example.test/path'])).toThrow('exit 2');
+      process.env.DSP_STUDIO_PIN = 'admin-secret-123';
+      process.env.DSP_STUDIO_OPERATOR_PIN = 'operator-secret-456';
+      expect(parseArgs([
+        '--host', '192.0.2.10', '--cert', 'c', '--key', 'k', '--allow-origin', 'https://studio.example.test',
+      ])).toMatchObject({ host: '192.0.2.10', pin: 'admin-secret-123', operatorPin: 'operator-secret-456' });
+    } finally {
+      delete process.env.DSP_STUDIO_PIN;
+      delete process.env.DSP_STUDIO_OPERATOR_PIN;
+      exit.mockRestore(); err.mockRestore();
+    }
   });
 });
 

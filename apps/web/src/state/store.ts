@@ -16,7 +16,6 @@ export interface Prefs {
   theme: 'auto' | 'dark' | 'light';
   /** bridge to use when the app is not served by a bridge ('' = none, browser mode) */
   bridgeUrl: string;
-  pin: string;
   clientName: string;
   lastDevice: string;
   /** keyboard / gesture hints in the editors */
@@ -35,7 +34,7 @@ export interface LogLine { at: number; kind: Toast['kind']; text: string }
 
 export type Dialog =
   | { kind: 'confirm'; title: string; message: string; ok: string; danger: boolean; resolve: (v: boolean) => void }
-  | { kind: 'prompt'; title: string; message?: string; label: string; value: string; maxLength?: number; inputMode?: 'text' | 'numeric'; ok: string; resolve: (v: string | null) => void };
+  | { kind: 'prompt'; title: string; message?: string; label: string; value: string; maxLength?: number; inputMode?: 'text' | 'numeric'; secret: boolean; ok: string; resolve: (v: string | null) => void };
 
 export interface AppState {
   backend: Backend | null;
@@ -60,12 +59,21 @@ export interface AppState {
 }
 
 const PREFS_KEY = 'dsp-studio.prefs';
-const defaults: Prefs = { theme: 'auto', bridgeUrl: '', pin: '', clientName: '', lastDevice: '', hints: true, expert: false, seen: [], lang: '' };
+const defaults: Prefs = { theme: 'auto', bridgeUrl: '', clientName: '', lastDevice: '', hints: true, expert: false, seen: [], lang: '' };
 function loadPrefs(): Prefs {
-  try { return { ...defaults, ...(JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<Prefs>) }; } catch { return { ...defaults }; }
+  try {
+    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<Prefs> & { pin?: unknown };
+    const { pin: _legacyPin, ...safe } = raw;
+    const prefs = { ...defaults, ...safe };
+    if ('pin' in raw) savePrefs(prefs); // erase credentials left by older versions
+    return prefs;
+  } catch { return { ...defaults }; }
 }
 function savePrefs(p: Prefs): void {
-  try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* private mode */ }
+  try {
+    const { pin: _pin, ...safe } = p as Prefs & { pin?: unknown };
+    localStorage.setItem(PREFS_KEY, JSON.stringify(safe));
+  } catch { /* private mode */ }
 }
 
 /** The chosen language, or the first one of the browser's list that the app speaks (English otherwise). */
@@ -130,9 +138,9 @@ export function confirmDialog(o: { title: string; message: string; ok?: string; 
     setState({ dialog: { kind: 'confirm', title: o.title, message: o.message, ok: o.ok ?? t('Confirmer'), danger: !!o.danger, resolve } });
   });
 }
-export function promptDialog(o: { title: string; message?: string; label: string; value?: string; maxLength?: number; inputMode?: 'text' | 'numeric'; ok?: string }): Promise<string | null> {
+export function promptDialog(o: { title: string; message?: string; label: string; value?: string; maxLength?: number; inputMode?: 'text' | 'numeric'; secret?: boolean; ok?: string }): Promise<string | null> {
   return new Promise((resolve) => {
-    setState({ dialog: { kind: 'prompt', title: o.title, message: o.message, label: o.label, value: o.value ?? '', maxLength: o.maxLength, inputMode: o.inputMode, ok: o.ok ?? t('Valider'), resolve } });
+    setState({ dialog: { kind: 'prompt', title: o.title, message: o.message, label: o.label, value: o.value ?? '', maxLength: o.maxLength, inputMode: o.inputMode, secret: o.secret === true, ok: o.ok ?? t('Valider'), resolve } });
   });
 }
 export function closeDialog(): void { setState({ dialog: null }); }
@@ -203,7 +211,7 @@ export async function startApp(): Promise<void> {
   setState({ served });
   const url = served ? defaultBridgeUrl() : p.bridgeUrl;
   if (url) {
-    const b = new BridgeBackend(url, { pin: p.pin, name: p.clientName || navigator.platform || t('navigateur') });
+    const b = new BridgeBackend(url, { name: p.clientName || navigator.platform || t('navigateur') });
     attach(b, 'bridge');
     try {
       await b.start();
@@ -269,7 +277,6 @@ export async function login(pin: string): Promise<boolean> {
   if (!b) return false;
   try {
     const role = await b.login(pin);
-    setPrefs({ pin });
     setState({ role });
     toast(role === 'admin' ? t('Accès administrateur') : role === 'operator' ? t('Accès opérateur') : t('Accès en lecture'), 'ok');
     return true;

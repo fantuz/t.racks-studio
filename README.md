@@ -109,9 +109,13 @@ npm run build
 npm start
 ```
 
-`npm start` runs the **bridge**, a small program that talks to the DSPs and serves the interface to
-every screen of the network. Open the address it shows: http://localhost:8080 on this computer, or
-the `http://192.168…:8080` one on a phone or a tablet of the same network.
+`npm start` runs the **bridge**, a small program that talks to the DSPs and serves the interface on
+**http://127.0.0.1:8080 only**. The safe default is local and does not open a LAN listener.
+
+LAN access is an explicit deployment mode. Choose one exact interface address; wildcard binds are
+rejected. The bridge then requires a trusted certificate/key pair plus distinct administrator and
+operator secrets of at least 12 printable characters. Until certificate onboarding is automated,
+keep the bridge on loopback unless you administer the TLS and client trust yourself.
 
 Then add your DSPs once, on the **Connection** screen. t.racks Studio remembers them: you connect to
 them and disconnect from them on that screen.
@@ -134,11 +138,18 @@ or a tablet.
 
 | Option | |
 |---|---|
-| `--pin code` | administrator code; without one, anyone on the network can change everything |
-| `--operator-pin code` | operator code: volumes, mutes and preset recall only |
+| `--host address` | exact listening address; `127.0.0.1` by default; wildcard addresses are rejected |
+| `--pin code` | administrator code for loopback use; command-line credentials are rejected in LAN mode |
+| `--operator-pin code` | distinct operator code for loopback use |
 | `--port n` | HTTP port, 8080 by default |
 | `--data folder` | remembered devices and library, `~/.dsp-studio` by default |
 | `--cert file --key file` | HTTPS, for the installable app, and for USB or serial in the browser of another computer |
+| `--allow-origin url` | one exact extra HTTPS origin; wildcards are rejected |
+| `--read-only` | blocks device, bridge-state and library changes even for an administrator |
+
+For LAN mode, inject `DSP_STUDIO_PIN` and `DSP_STUDIO_OPERATOR_PIN` through the service manager or
+another protected environment source. Do not put either secret in command-line arguments. Both must
+be distinct printable values of 12–128 characters.
 
 ### Linux and USB
 
@@ -184,10 +195,22 @@ The [demo guide](docs/demo.md) covers Docker Compose, Kubernetes, reverse proxie
 
 ## Security
 
-Without codes, anyone on the network can change every setting: set `--pin` as soon as the network
-is not yours alone. The bridge refuses pages from other sites (origin check), stops accepting codes
-for a minute after several wrong ones, and never sends the commands reserved for the factory
-(firmware update, memory erase) to a DSP.
+Without codes, the bridge starts on loopback only. A LAN listener fails before binding unless it has
+TLS and two strong, distinct roles. WebSocket Origin and Host headers are matched independently
+against the configured endpoints; wildcard and missing browser origins are rejected on LAN. Public
+health is redacted. Raw frames, port paths and library data require administrator access.
+
+The bridge replaces each supplied access code with a separately salted, per-start scrypt derivation
+and verifies attempts with constant-time digest comparison. The browser keeps a successful code only
+in the live page memory; it is never written to local storage, so a refresh may ask for it again.
+Viewer and operator snapshots expose only the system device ID and IP address, never raw system
+memory or password-bearing fields.
+
+`--read-only` adds a server-wide guard, and a DSP whose model capability is read-only inherits the
+same device-write guard even without that switch. It also suspends automatic gain, proxy relay and
+bridge-state persistence for that run. Whole-unit and all-preset downloads are blocked in read-only
+mode because affected firmware performs them by recalling presets. Automated certificate generation
+and cookie-based LAN sessions remain future hardening work.
 
 ## Tested on the real firmware
 

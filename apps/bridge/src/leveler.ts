@@ -37,6 +37,7 @@ export class Levelers extends EventEmitter {
   private readonly file: string | null;
   private readonly historyDir: string | null;
   private readonly log: (m: string) => void;
+  private readOnly = false;
 
   constructor(hub: Hub, file: string | null, log: (m: string) => void = () => {}) {
     super();
@@ -66,6 +67,23 @@ export class Levelers extends EventEmitter {
 
   find(key: string): Leveler | undefined { return this.map.get(key); }
 
+  /** Stops autonomous device and history writes without changing the saved leveler settings. */
+  setReadOnly(on: boolean): void {
+    if (this.readOnly === on) return;
+    this.readOnly = on;
+    if (on) {
+      for (const lv of this.map.values()) lv.detach();
+      if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+      if (this.historyTimer) { clearInterval(this.historyTimer); this.historyTimer = null; }
+    } else {
+      this.sync();
+      if (this.historyDir && !this.historyTimer) {
+        this.historyTimer = setInterval(() => { void this.writeHistories(); }, HISTORY_WRITE_MS);
+        this.historyTimer.unref?.();
+      }
+    }
+  }
+
   get(key: string): Leveler {
     const lv = this.map.get(key);
     if (!lv) throw new Error('appareil inconnu');
@@ -88,7 +106,7 @@ export class Levelers extends EventEmitter {
         lv.onState((st) => this.emit('state', key, st));
         this.map.set(key, lv);
       }
-      if (d.session && d.state === 'online' && d.session.model?.control === 'read-write') lv.attach(d.session);
+      if (!this.readOnly && d.session && d.state === 'online' && d.session.model?.control === 'read-write') lv.attach(d.session);
       else if (lv.attached) lv.detach();
     }
     for (const [key, lv] of this.map) {

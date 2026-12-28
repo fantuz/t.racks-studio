@@ -4,6 +4,7 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -12,7 +13,7 @@ import {
   callSession, canApply, canCall, DSP_TCP_PORT, sourceKey, validateAction, validateSource, type Action, type FoundModule, type Role, type SessionSnapshot, type SourceSpec,
 } from '@dsp-studio/protocol';
 import { discover, probeIds } from './discovery.ts';
-import { Hub } from './hub.ts';
+import { Hub, type DeviceInfo } from './hub.ts';
 import type { Levelers } from './leveler.ts';
 import { Library } from './library.ts';
 import { lanUrls } from './net.ts';
@@ -58,10 +59,12 @@ export interface ServerOptions {
   pins?: { admin?: string; operator?: string };
   /** HTTPS (needed by browsers for the microphone / WebHID when not on localhost) */
   tls?: { cert: Buffer | string; key: Buffer | string };
-  /** extra web origins allowed to connect (e.g. the app hosted on GitHub Pages), '*' = any */
+  /** exact extra web origins allowed to connect (e.g. the app hosted on GitHub Pages) */
   allowOrigins?: string[];
   /** demo instance open to anyone: see Sandbox */
   sandbox?: Sandbox;
+  /** reject every persistent or device-changing operation, even for administrators */
+  readOnly?: boolean;
   onDevicesChanged?: () => void;
   log?: (msg: string) => void;
 }
@@ -82,34 +85,126 @@ const MIME: Record<string, string> = {
   '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.map': 'application/json',
 };
 
-const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || /^127(?:\.\d{1,3}){3}$/.test(h);
+}
+
+export function isWildcardHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '' || h === '*' || h === '0.0.0.0' || h === '::' || h === '0:0:0:0:0:0:0:0';
+}
 
 /**
  * Browsers let any web page open a WebSocket to any address, so a page from the internet could try
  * to drive the DSP through the bridge. Only the app served by the bridge itself, a dev server on
- * this computer and the origins given with --allow-origin may connect (tools without an Origin
- * header, like the CLI tests, are allowed).
+ * this computer and the origins given with --allow-origin may connect. Missing Origin headers are
+ * accepted only on a loopback listener; the Host header must always name the configured listener.
  */
-export function originAllowed(origin: string | undefined, host: string | undefined, allowed: string[] = []): boolean {
-  if (!origin) return true;
+export function originAllowed(
+  origin: string | undefined,
+  ownOrigins: readonly string[],
+  allowed: readonly string[] = [],
+  allowMissing = false,
+): boolean {
+  if (!origin) return allowMissing;
   let u: URL;
   try { u = new URL(origin); } catch { return false; }
-  if (host && u.host === host) return true;
-  if (LOCAL_HOSTS.has(u.hostname)) return true;
-  return allowed.includes('*') || allowed.includes(u.origin);
+  if (!/^https?:$/.test(u.protocol) || u.origin !== origin || u.username || u.password) return false;
+  return ownOrigins.includes(u.origin) || allowed.includes(u.origin);
 }
 
+/** The handshake Host must name the exact configured listener, independently of Origin. */
+export function hostAllowed(host: string | undefined, expected: readonly string[]): boolean {
+  if (!host || host.trim() !== host || /[\s,@/\\]/.test(host)) return false;
+  return expected.some((candidate) => candidate.toLowerCase() === host.toLowerCase());
+}
+
+function exactHttpOrigin(origin: string): URL | null {
+  try {
+    const u = new URL(origin);
+    return /^https?:$/.test(u.protocol) && u.origin === origin && !u.username && !u.password ? u : null;
+  } catch { return null; }
+}
+
+interface StoredCredential { salt: Buffer; digest: Buffer }
+const credential = (secret: string | undefined): StoredCredential | null => {
+  if (!secret) return null;
+  const salt = randomBytes(16);
+  return { salt, digest: scryptSync(secret, salt, 32) };
+};
+const credentialMatches = (value: unknown, stored: StoredCredential | null): Promise<boolean> => {
+  if (!stored) return Promise.resolve(false);
+  const valid = typeof value === 'string' && value.length > 0 && value.length <= 128;
+  return new Promise((resolve, reject) => {
+    scrypt(valid ? value : '\0', stored.salt, stored.digest.length, (error, derived) => {
+      if (error) reject(error);
+      else resolve(valid && timingSafeEqual(derived, stored.digest));
+    });
+  });
+};
+
 export function startServer(o: ServerOptions): Promise<http.Server | https.Server> {
+  if (isWildcardHost(o.host)) throw new Error('adresse d’écoute générique interdite');
+  for (const origin of o.allowOrigins ?? []) {
+    const parsed = exactHttpOrigin(origin);
+    if (!parsed) throw new Error(t('origine autorisée invalide : {0}', origin));
+    if (!isLoopbackHost(o.host) && parsed.protocol !== 'https:') {
+      throw new Error(t('une écoute réseau HTTPS n’accepte que des origines HTTPS'));
+    }
+  }
+  if (!isLoopbackHost(o.host)) {
+    const strong = (p: string | undefined): boolean => !!p && /^[\x21-\x7e]{12,128}$/.test(p);
+    if (!o.tls) throw new Error('TLS requis pour une écoute réseau');
+    if (!strong(o.pins?.admin) || !strong(o.pins?.operator) || o.pins?.admin === o.pins?.operator) {
+      throw new Error('deux codes réseau forts et distincts sont requis');
+    }
+  }
+  const credentials = { admin: credential(o.pins?.admin), operator: credential(o.pins?.operator) };
+  const pinRequired = !!(credentials.admin || credentials.operator);
+  // Keep only the per-start salted derivations in the long-lived server closure.
+  o.pins = undefined;
+  if (o.readOnly) {
+    const suspendAutomaticWrites = (): void => {
+      for (const d of o.hub.devices.values()) {
+        d.proxy.on = false;
+        d.proxy.attached?.setWatch(0);
+      }
+    };
+    suspendAutomaticWrites();
+    o.hub.on('devices', suspendAutomaticWrites);
+    o.levelers?.setReadOnly(true);
+  }
   const log = o.log ?? ((m: string) => console.log(m));
   const clients = new Map<number, Client>();
   let nextId = 1;
-  /** WebSocket connections since the start (a demo instance knows from it whether anyone came) */
+  /** Connection counters are safe operational health; device identities remain private. */
   let connections = 0;
   // device key -> client (and its sequence number) whose action is being applied right now
   const origin = new Map<string, { client: number; seq: number }>();
 
   const send = (c: Client, msg: unknown): void => {
     if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(msg));
+  };
+  const infoFor = (c: Client, info: DeviceInfo): DeviceInfo => {
+    if (c.role !== 'viewer') return info;
+    if (info.spec.kind === 'usb') {
+      const { path: _path, ...spec } = info.spec;
+      return { ...info, spec };
+    }
+    if (info.spec.kind === 'serial') return { ...info, spec: { ...info.spec, path: '[redacted]' } };
+    return info;
+  };
+  const devicesFor = (c: Client, list = o.hub.list()): DeviceInfo[] => list.map((d) => infoFor(c, d));
+  const proxyFor = (c: Client, state: unknown): unknown => {
+    if (c.role !== 'viewer' || !state || typeof state !== 'object') return state;
+    return { ...(state as Record<string, unknown>), reference: null };
+  };
+  const snapshotFor = (c: Client, snap: SessionSnapshot | null): unknown => {
+    if (c.role === 'admin' || !snap?.system) return snap;
+    const { deviceId, ip } = snap.system;
+    // Explicit allowlist: raw contains both four-character passwords and any future system secrets.
+    return { ...snap, system: { deviceId, ip: [...ip] } };
   };
   const toSubs = (key: string, msg: unknown, filter?: (c: Client) => boolean): void => {
     const text = JSON.stringify(msg);
@@ -124,7 +219,11 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     st.pending = snap;
     const flush = (): void => {
       st.timer = null; st.last = Date.now();
-      if (st.pending) toSubs(key, { t: 'snapshot', key, snap: st.pending });
+      if (st.pending) {
+        for (const c of clients.values()) if (c.subs.has(key)) {
+          send(c, { t: 'snapshot', key, snap: snapshotFor(c, st.pending) });
+        }
+      }
       st.pending = null;
     };
     const wait = 100 - (Date.now() - st.last);
@@ -137,25 +236,31 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     toSubs(key, { t: 'action', key, action: a.action, origin: from?.client ?? 0, seq: from?.seq ?? 0 });
   });
   o.hub.on('meters', (key: string, m: { db: number[]; status: number }) => toSubs(key, { t: 'meters', key, db: m.db.map((v) => Math.round(v * 10) / 10), status: m.status }));
-  o.hub.on('frame', (key: string, f: { dir: string; hex: string; t: number }) => toSubs(key, { t: 'frame', key, dir: f.dir, hex: f.hex, at: f.t }, (c) => c.debug.has(key)));
+  o.hub.on('frame', (key: string, f: { dir: string; hex: string; t: number }) => toSubs(
+    key,
+    { t: 'frame', key, dir: f.dir, hex: f.hex, at: f.t },
+    (c) => c.role === 'admin' && c.debug.has(key),
+  ));
   o.levelers?.on('state', (key: string, state: unknown) => toSubs(key, { t: 'leveler', key, state }));
-  o.hub.on('proxy', (key: string, state: unknown) => toSubs(key, { t: 'proxy', key, state }));
+  o.hub.on('proxy', (key: string, state: unknown) => {
+    for (const c of clients.values()) if (c.subs.has(key)) send(c, { t: 'proxy', key, state: proxyFor(c, state) });
+  });
   o.hub.on('external', (key: string, change: unknown) => toSubs(key, { t: 'external', key, change }));
   o.hub.on('devices', (list) => {
-    for (const c of clients.values()) send(c, { t: 'devices', list });
-    o.onDevicesChanged?.();
+    for (const c of clients.values()) send(c, { t: 'devices', list: devicesFor(c, list) });
+    if (!o.readOnly) o.onDevicesChanged?.();
   });
 
   // ----------------------------------------------------------------- requests
   // a few wrong PINs from one address lock that address out for a while (4-digit PINs are short)
   const failures = new Map<string, { count: number; until: number }>();
-  const checkPin = (c: Client, ip: string, pin: unknown): Role => {
+  const checkPin = async (c: Client, ip: string, pin: unknown): Promise<Role> => {
     const f = failures.get(ip);
     if (f && f.until > Date.now()) throw new Error('trop de codes erronés, réessayez dans une minute');
-    const role = roleOf(pin);
+    const role = await roleOf(pin);
     const pinGiven = pin !== undefined && pin !== null && pin !== '';
     if (pinGiven && role === 'viewer') {
-      const n = (f?.count ?? 0) + 1;
+      const n = (failures.get(ip)?.count ?? 0) + 1;
       failures.set(ip, { count: n, until: n >= 5 ? Date.now() + 60_000 : 0 });
       if (n >= 5) log(`trop de codes erronés depuis ${ip}`);
       throw new Error('code incorrect');
@@ -164,11 +269,14 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     c.role = role;
     return role;
   };
-  const roleOf = (pin: unknown): Role => {
-    const p = o.pins;
-    if (!p || (!p.admin && !p.operator)) return 'admin';
-    if (p.admin && pin === p.admin) return 'admin';
-    if (p.operator && pin === p.operator) return 'operator';
+  const roleOf = async (pin: unknown): Promise<Role> => {
+    if (!pinRequired) return 'admin';
+    // Evaluate both roles so a valid administrator code does not take a shorter comparison path.
+    const [admin, operator] = await Promise.all([
+      credentialMatches(pin, credentials.admin), credentialMatches(pin, credentials.operator),
+    ]);
+    if (admin) return 'admin';
+    if (operator) return 'operator';
     return 'viewer';
   };
   const deviceOf = (key: unknown) => {
@@ -183,6 +291,11 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   };
   const needAdmin = (c: Client): void => { if (c.role !== 'admin') throw new Error('action réservée à l’administrateur'); };
   const needOperator = (c: Client): void => { if (c.role === 'viewer') throw new Error('action non autorisée pour ce rôle'); };
+  const immutable = (): never => { throw new Error('mode lecture seule : modification interdite'); };
+  const requireWritable = (session?: ReturnType<typeof sessionOf>): void => {
+    if (o.readOnly || session?.model?.control === 'read-only') immutable();
+  };
+  const readOnlyCalls = new Set(['sync', 'readConfig', 'refreshLock', 'readSystem']);
 
   // ----------------------------------------------------------------- demo instance (sandbox)
   const sb = o.sandbox;
@@ -226,17 +339,27 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
 
   async function handle(c: Client, m: Record<string, unknown>): Promise<unknown> {
     switch (m.t) {
-      case 'hello':
-        checkPin(c, c.ip, m.pin);
+      case 'hello': {
+        const oldRole = c.role;
+        await checkPin(c, c.ip, m.pin);
+        if (c.role !== 'admin') c.debug.clear();
+        if (oldRole === 'admin' && c.role !== 'admin') {
+          for (const key of c.subs) {
+            const snap = o.hub.get(key)?.snapshot() ?? null;
+            if (snap) send(c, { t: 'snapshot', key, snap: snapshotFor(c, snap) });
+          }
+      }
         c.name = String(m.name ?? '').slice(0, 40);
         // `urls`: where the other screens of the network open the app (QR code); none on a demo instance
         return {
-          version: BRIDGE_VERSION, role: c.role, devices: o.hub.list(), pinRequired: !!(o.pins?.admin || o.pins?.operator), sandbox: !!sb,
-          urls: sb ? [] : lanUrls(o.port, o.host, !!o.tls, false),
+          version: BRIDGE_VERSION, role: c.role, devices: devicesFor(c), pinRequired, sandbox: !!sb,
+          readOnly: o.readOnly === true, urls: sb ? [] : lanUrls(o.port, o.host, !!o.tls, false),
         };
-      case 'devices': return o.hub.list();
+        }
+      case 'devices': return devicesFor(c);
       case 'add': {
         needAdmin(c);
+        if (o.readOnly) immutable();
         const spec = validateSource(m.spec);
         sandboxed(spec, 'add');
         const d = o.hub.add(spec, typeof m.label === 'string' ? m.label.slice(0, 60) : undefined);
@@ -244,9 +367,10 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
         if (m.proxy === true && !sb && spec.kind !== 'demo' && !d.proxy.on) d.proxy.set(true);
         return d.info();
       }
-      case 'remove': needAdmin(c); await o.hub.remove(String(m.key)); return true;
+      case 'remove': needAdmin(c); if (o.readOnly) immutable(); await o.hub.remove(String(m.key)); return true;
       case 'rename': {
         needAdmin(c);
+        if (o.readOnly) immutable();
         const d = deviceOf(m.key); d.label = String(m.label).slice(0, 60) || d.label;
         o.hub.emit('devices', o.hub.list());
         return true;
@@ -256,13 +380,18 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       case 'subscribe': {
         const key = String(m.key);
         const d = deviceOf(key);
+        if (m.debug) needAdmin(c);
         c.subs.add(key);
         if (m.debug) c.debug.add(key); else c.debug.delete(key);
-        return { info: d.info(), snap: d.snapshot(), leveler: o.levelers?.find(key)?.state() ?? null, proxy: d.proxy.state() };
+        return {
+          info: infoFor(c, d.info()), snap: snapshotFor(c, d.snapshot()), leveler: o.levelers?.find(key)?.state() ?? null,
+          proxy: proxyFor(c, d.proxy.state()),
+        };
       }
       case 'unsubscribe': c.subs.delete(String(m.key)); c.debug.delete(String(m.key)); return true;
       case 'action': {
         const s = sessionOf(m.key);
+        requireWritable(s);
         if (!s.snap.model) throw new Error("l'appareil n'est pas prêt");
         const a = validateAction(s.snap.model, m.action);
         if (!canApply(c.role, a)) throw new Error('action non autorisée pour ce rôle');
@@ -276,6 +405,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       case 'call': {
         const method = String(m.method);
         const s = sessionOf(m.key);
+        if ((o.readOnly || s.model?.control === 'read-only') && !readOnlyCalls.has(method)) immutable();
         if (!canCall(c.role, method)) throw new Error('action non autorisée pour ce rôle');
         return await callSession(s, method, Array.isArray(m.args) ? m.args : []);
       }
@@ -284,6 +414,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
         const d = deviceOf(m.key);
         const lv = o.levelers?.get(String(d.key));
         if (!lv) throw new Error('requête inconnue');
+        if (o.readOnly && m.op !== 'state' && m.op !== 'history') immutable();
         if (m.op !== 'state' && m.op !== 'history' && d.session?.model?.control === 'read-only') {
           throw new Error('fonction indisponible pour cet appareil en lecture seule');
         }
@@ -305,20 +436,22 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
           case 'state': return d.proxy.state();
           case 'set':
             needAdmin(c);
+            requireWritable(d.session ?? undefined);
             if (sb && m.value === true) throw new Error('instance de démonstration : mode proxy indisponible');
             return d.proxy.set(m.value === true);
           case 'rescan': needOperator(c); return await d.proxy.rescan();
           case 'reference': {
             needAdmin(c);
+            requireWritable(d.session ?? undefined);
             if (sb && (await o.library.list()).length >= sb.maxLibrary) throw new Error('bibliothèque pleine sur cette instance de démonstration');
             return await d.proxy.takeReference();
           }
-          case 'restore': needAdmin(c); return await d.proxy.restore();
+          case 'restore': needAdmin(c); requireWritable(d.session ?? undefined); return await d.proxy.restore();
           default: throw new Error('requête inconnue');
         }
       }
       case 'discover': needAdmin(c); return sb ? sandboxFound() : discover({ sweep: !!m.sweep });
-      case 'ports': return sb ? { usb: [], serial: [] } : { usb: await listUsb(), serial: await listSerial() };
+      case 'ports': needAdmin(c); return sb ? { usb: [], serial: [] } : { usb: await listUsb(), serial: await listSerial() };
       case 'probe': {
         needAdmin(c);
         const spec = validateSource(m.spec);
@@ -327,10 +460,11 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
         if (!t) return [];
         try { return await probeIds(t, Number(m.max ?? 16)); } finally { await t.close(); }
       }
-      case 'library.list': return o.library.list();
-      case 'library.get': return o.library.get(String(m.id));
+      case 'library.list': needAdmin(c); return o.library.list();
+      case 'library.get': needAdmin(c); return o.library.get(String(m.id));
       case 'library.save': {
         needAdmin(c);
+        if (o.readOnly) immutable();
         if (sb) {
           const id = (m.entry as { id?: unknown } | null)?.id;
           const list = await o.library.list();
@@ -338,7 +472,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
         }
         return o.library.save(m.entry as Parameters<Library['save']>[0]);
       }
-      case 'library.remove': needAdmin(c); await o.library.remove(String(m.id)); return true;
+      case 'library.remove': needAdmin(c); if (o.readOnly) immutable(); await o.library.remove(String(m.id)); return true;
       default: throw new Error('requête inconnue');
     }
   }
@@ -349,9 +483,10 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     const url = new URL(req.url ?? '/', 'http://x');
     if (url.pathname === '/api/health') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      // `clients`: screens open right now, `connections`: since the start (a demo instance starts again
-      // from scratch once nobody has come for a while)
-      res.end(JSON.stringify({ ok: true, version: BRIDGE_VERSION, devices: o.hub.list(), clients: clients.size, connections }));
+      res.end(JSON.stringify({
+        ok: true, version: BRIDGE_VERSION, readOnly: o.readOnly === true,
+        clients: clients.size, connections,
+      }));
       return;
     }
     if (!webRoot) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); res.end(t('interface web non compilée (npm run build)')); return; }
@@ -372,10 +507,25 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   };
   const server = o.tls ? https.createServer({ cert: o.tls.cert, key: o.tls.key }, onRequest) : http.createServer(onRequest);
 
+  const ownOrigins = (): string[] => {
+    const address = server.address();
+    const port = address && typeof address === 'object' ? address.port : o.port;
+    const host = o.host.includes(':') && !o.host.startsWith('[') ? `[${o.host}]` : o.host;
+    const url = new URL(`${o.tls ? 'https' : 'http'}://${host}`);
+    url.port = String(port);
+    return [url.origin];
+  };
+  const ownHosts = (): string[] => ownOrigins().map((origin) => new URL(origin).host);
+
   const wss = new WebSocketServer({
     server, path: '/ws', maxPayload: 4 * 1024 * 1024,
     verifyClient: (info: { origin: string; req: http.IncomingMessage }) => {
-      const ok = originAllowed(info.origin || undefined, info.req.headers.host, o.allowOrigins);
+      const ok = hostAllowed(info.req.headers.host, ownHosts()) && originAllowed(
+        info.origin || undefined,
+        ownOrigins(),
+        o.allowOrigins,
+        isLoopbackHost(o.host),
+      );
       if (!ok) log(`connexion refusée depuis l'origine ${info.origin}`);
       return ok;
     },
@@ -394,7 +544,10 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   server.on('close', () => { clearInterval(heartbeat); if (idleTimer) clearTimeout(idleTimer); });
 
   wss.on('connection', (ws, req) => {
-    const c: Client = { id: nextId++, ip: req.socket.remoteAddress ?? '?', ws, role: roleOf(undefined), name: '', subs: new Set(), debug: new Set() };
+    const c: Client = {
+      id: nextId++, ip: req.socket.remoteAddress ?? '?', ws, role: pinRequired ? 'viewer' : 'admin',
+      name: '', subs: new Set(), debug: new Set(),
+    };
     clients.set(c.id, c);
     connections++;
     nobodyLeft();
@@ -411,7 +564,10 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       );
     });
     ws.on('close', () => { clients.delete(c.id); log(`client ${c.id} parti`); nobodyLeft(); });
-    send(c, { t: 'welcome', id: c.id, version: BRIDGE_VERSION, pinRequired: !!(o.pins?.admin || o.pins?.operator) });
+    send(c, {
+      t: 'welcome', id: c.id, version: BRIDGE_VERSION,
+      pinRequired, readOnly: o.readOnly === true,
+    });
   });
 
   return new Promise((res, rej) => {

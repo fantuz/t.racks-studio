@@ -35,7 +35,7 @@ export function RemoteView(): React.JSX.Element {
   const link = mirror?.info?.state;
 
   const changeRole = async (): Promise<void> => {
-    const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'numeric', ok: t('Valider') });
+    const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'text', maxLength: 128, secret: true, ok: t('Valider') });
     if (pin) await login(pin);
   };
 

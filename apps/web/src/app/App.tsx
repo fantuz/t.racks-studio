@@ -304,7 +304,7 @@ function RoleButton(): React.JSX.Element {
   const label = role === 'admin' ? t('Administrateur') : role === 'operator' ? t('Opérateur') : t('Lecture seule');
   return (
     <Button small icon="user" kind="ghost" title={t('Changer d’accès (code PIN)')} onClick={async () => {
-      const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'numeric', ok: t('Valider') });
+      const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'text', maxLength: 128, secret: true, ok: t('Valider') });
       if (pin) await login(pin);
     }}>{label}</Button>
   );
@@ -418,7 +418,7 @@ function DialogHost(): React.JSX.Element | null {
       {d.message && <p className="muted pre">{d.message}</p>}
       <label className="field">
         <span className="field-label">{d.label}</span>
-        <TextInput value={text} onChange={setText} maxLength={d.maxLength} inputMode={d.inputMode} autoFocus onEnter={() => done(text)} label={d.label} />
+        <TextInput value={text} onChange={setText} maxLength={d.maxLength} inputMode={d.inputMode} type={d.secret ? 'password' : 'text'} autoFocus onEnter={() => done(text)} label={d.label} />
         {d.maxLength && <span className="field-hint">{tx('{0} / {1} caractères', text.length, d.maxLength)}</span>}
       </label>
     </Modal>

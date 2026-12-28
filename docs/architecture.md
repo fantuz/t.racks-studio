@@ -157,12 +157,25 @@ voit la même chose, sans relire l’appareil.
 
 Sécurité :
 
-- sans code, tout le monde est administrateur ; avec `--pin` et `--operator-pin`, un écran sans code
-  est en lecture seule, un opérateur ne peut que régler les volumes, les mutes et rappeler un
-  preset ;
+- le pont écoute seulement sur `127.0.0.1` par défaut ; une adresse réseau précise exige TLS et
+  deux codes forts et distincts, et les adresses génériques sont refusées ;
+- avec `--pin` et `--operator-pin`, un écran sans code est en lecture seule, un opérateur ne peut
+  que régler les volumes, les mutes et rappeler un preset ;
+- en écoute réseau, les deux codes doivent venir de l’environnement et non de la ligne de commande ;
+  le pont ne conserve que des dérivations scrypt salées à chaque démarrage et compare les empreintes
+  en temps constant ; le navigateur garde le code uniquement en mémoire vive ;
 - cinq codes faux depuis une même adresse bloquent cette adresse une minute ;
-- le WebSocket n’accepte que les pages servies par le pont lui-même (ou les origines données avec
-  `--allow-origin`), pour qu’un autre site ouvert dans le navigateur ne puisse pas piloter le DSP ;
+- le WebSocket n’accepte que l’origine exacte du pont ou celles données explicitement avec
+  `--allow-origin` ; l’en-tête Host doit aussi désigner exactement l’écoute configurée, et les
+  jokers sont refusés ;
+- l’état HTTP public est expurgé ; les trames brutes, chemins de ports et données de bibliothèque
+  sont réservés à l’administrateur ;
+- les instantanés d’un lecteur ou opérateur ne contiennent que l’identifiant et l’adresse IP du
+  système, jamais sa mémoire brute ni les champs susceptibles de contenir des mots de passe ;
+- `--read-only` interdit toute modification, même à l’administrateur, et les modèles déclarés en
+  lecture seule refusent toujours les commandes d’écriture ; le gain automatique, le relais proxy
+  et l’enregistrement de l’état du pont sont suspendus pendant cette exécution ; la lecture de tous
+  les presets et le téléchargement complet sont aussi refusés car ils rappellent des presets ;
 - chaque argument reçu est vérifié (`rpc.ts`) avant d’atteindre la session.
 
 ## L’interface (`apps/web`)
