@@ -43,10 +43,17 @@ export interface Sandbox {
 /** The sandbox of a bridge whose remembered devices are `devices`. */
 export function sandboxOf(devices: { spec: SourceSpec; label?: string }[]): Sandbox {
   const endpoints: Sandbox['endpoints'] = [];
+  let allowedDevices = 0;
   for (const d of devices) {
-    if (d.spec.kind === 'tcp') endpoints.push({ host: d.spec.host, port: d.spec.port ?? DSP_TCP_PORT, name: d.label ?? 'Module Ethernet' });
+    // A public sandbox may inherit a stale bridge.json. Never turn an old physical-LAN entry into
+    // an allowed endpoint: only the loopback firmware emulators seeded by demo.ts are reachable.
+    if (d.spec.kind === 'tcp' && isLoopbackHost(d.spec.host)) {
+      endpoints.push({ host: d.spec.host, port: d.spec.port ?? DSP_TCP_PORT, name: d.label ?? 'Module Ethernet' });
+      allowedDevices++;
+    }
+    if (d.spec.kind === 'demo') allowedDevices++;
   }
-  return { endpoints, maxDevices: Math.max(8, devices.length + 2), maxLibrary: 50, idleDisconnectMs: 2 * 60_000 };
+  return { endpoints, maxDevices: Math.max(8, allowedDevices + 2), maxLibrary: 50, idleDisconnectMs: 2 * 60_000 };
 }
 
 export interface ServerOptions {
@@ -124,6 +131,17 @@ export function hostAllowed(host: string | undefined, expected: readonly string[
   return expected.some((candidate) => candidate.toLowerCase() === host.toLowerCase());
 }
 
+/** A public sandbox accepts a browser only when its exact Origin names its Host. */
+export function sameOriginHost(
+  host: string | undefined,
+  origin: string | undefined,
+  protocol?: 'http:' | 'https:',
+): boolean {
+  if (!origin) return false;
+  const parsed = exactHttpOrigin(origin);
+  return !!parsed && (!protocol || parsed.protocol === protocol) && hostAllowed(host, [parsed.host]);
+}
+
 function exactHttpOrigin(origin: string): URL | null {
   try {
     const u = new URL(origin);
@@ -149,15 +167,15 @@ const credentialMatches = (value: unknown, stored: StoredCredential | null): Pro
 };
 
 export function startServer(o: ServerOptions): Promise<http.Server | https.Server> {
-  if (isWildcardHost(o.host)) throw new Error('adresse d’écoute générique interdite');
+  if (isWildcardHost(o.host) && !o.sandbox) throw new Error('adresse d’écoute générique interdite');
   for (const origin of o.allowOrigins ?? []) {
     const parsed = exactHttpOrigin(origin);
     if (!parsed) throw new Error(t('origine autorisée invalide : {0}', origin));
-    if (!isLoopbackHost(o.host) && parsed.protocol !== 'https:') {
+    if (!isLoopbackHost(o.host) && !o.sandbox && parsed.protocol !== 'https:') {
       throw new Error(t('une écoute réseau HTTPS n’accepte que des origines HTTPS'));
     }
   }
-  if (!isLoopbackHost(o.host)) {
+  if (!isLoopbackHost(o.host) && !o.sandbox) {
     const strong = (p: string | undefined): boolean => !!p && /^[\x21-\x7e]{12,128}$/.test(p);
     if (!o.tls) throw new Error('TLS requis pour une écoute réseau');
     if (!strong(o.pins?.admin) || !strong(o.pins?.operator) || o.pins?.admin === o.pins?.operator) {
@@ -166,6 +184,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   }
   const credentials = { admin: credential(o.pins?.admin), operator: credential(o.pins?.operator) };
   const pinRequired = !!(credentials.admin || credentials.operator);
+  const sb = o.sandbox;
   // Keep only the per-start salted derivations in the long-lived server closure.
   o.pins = undefined;
   if (o.readOnly) {
@@ -199,7 +218,15 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     if (info.spec.kind === 'serial') return { ...info, spec: { ...info.spec, path: '[redacted]' } };
     return info;
   };
-  const devicesFor = (c: Client, list = o.hub.list()): DeviceInfo[] => list.map((d) => infoFor(c, d));
+  const allowedInSandbox = (spec: SourceSpec): boolean => {
+    if (!sb || spec.kind === 'demo') return true;
+    if (spec.kind !== 'tcp') return false;
+    const port = spec.port ?? DSP_TCP_PORT;
+    return sb.endpoints.some((e) => e.host === spec.host && e.port === port);
+  };
+  const devicesFor = (c: Client, list = o.hub.list()): DeviceInfo[] => list
+    .filter((d) => allowedInSandbox(d.spec))
+    .map((d) => infoFor(c, d));
   const proxyFor = (c: Client, state: unknown): unknown => {
     if (c.role === 'admin' || !state || typeof state !== 'object') return state;
     return { ...(state as Record<string, unknown>), reference: null };
@@ -286,6 +313,9 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   const deviceOf = (key: unknown) => {
     const d = o.hub.get(String(key));
     if (!d) throw new Error('appareil inconnu');
+    if (!allowedInSandbox(d.spec)) {
+      throw new Error('instance de démonstration : appareil physique indisponible');
+    }
     return d;
   };
   const sessionOf = (key: unknown) => {
@@ -302,7 +332,6 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   const readOnlyCalls = new Set(['sync', 'readConfig', 'refreshLock', 'readSystem']);
 
   // ----------------------------------------------------------------- demo instance (sandbox)
-  const sb = o.sandbox;
   /** Refuses, on a demo instance, any device but its emulated DSPs and demo DSPs. */
   const sandboxed = (spec: SourceSpec, use: 'add' | 'probe'): void => {
     if (!sb) return;
@@ -316,7 +345,8 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     } else if (spec.kind !== 'demo') {
       throw new Error('instance de démonstration : seuls ses DSP émulés et les DSP de démonstration sont accessibles');
     }
-    if (use === 'add' && !o.hub.get(sourceKey(spec)) && o.hub.devices.size >= sb.maxDevices) {
+    const allowedDeviceCount = [...o.hub.devices.values()].filter((d) => allowedInSandbox(d.spec)).length;
+    if (use === 'add' && !o.hub.get(sourceKey(spec)) && allowedDeviceCount >= sb.maxDevices) {
       throw new Error(`instance de démonstration : ${sb.maxDevices} appareils au plus`);
     }
   };
@@ -371,7 +401,13 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
         if (m.proxy === true && !sb && spec.kind !== 'demo' && !d.proxy.on) d.proxy.set(true);
         return d.info();
       }
-      case 'remove': needAdmin(c); if (o.readOnly) immutable(); await o.hub.remove(String(m.key)); return true;
+      case 'remove': {
+        needAdmin(c);
+        if (o.readOnly) immutable();
+        const d = deviceOf(m.key);
+        await o.hub.remove(d.key);
+        return true;
+      }
       case 'rename': {
         needAdmin(c);
         if (o.readOnly) immutable();
@@ -524,12 +560,15 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   const wss = new WebSocketServer({
     server, path: '/ws', maxPayload: 4 * 1024 * 1024,
     verifyClient: (info: { origin: string; req: http.IncomingMessage }) => {
-      const ok = hostAllowed(info.req.headers.host, ownHosts()) && originAllowed(
-        info.origin || undefined,
-        ownOrigins(),
-        o.allowOrigins,
-        isLoopbackHost(o.host),
-      );
+      const networkSandbox = !!sb && !isLoopbackHost(o.host);
+      const ok = networkSandbox
+        ? sameOriginHost(info.req.headers.host, info.origin || undefined, o.tls ? 'https:' : 'http:')
+        : hostAllowed(info.req.headers.host, ownHosts()) && originAllowed(
+          info.origin || undefined,
+          ownOrigins(),
+          o.allowOrigins,
+          isLoopbackHost(o.host),
+        );
       if (!ok) log(`connexion refusée depuis l'origine ${info.origin}`);
       return ok;
     },

@@ -113,8 +113,10 @@ npm start
 **http://127.0.0.1:8080 only**. The safe default is local and does not open a LAN listener.
 
 LAN access is an explicit deployment mode. Choose one exact interface address; wildcard binds are
-rejected. The bridge then requires a trusted certificate/key pair plus distinct administrator and
-operator secrets of at least 12 printable characters. Until certificate onboarding is automated,
+rejected. The sole exception is the isolated public Docker demo, which binds inside its container
+but can reach only loopback firmware emulators and synthetic demo devices. The bridge then requires
+a trusted certificate/key pair plus distinct administrator and operator secrets of at least 12
+printable characters. Until certificate onboarding is automated,
 keep the bridge on loopback unless you administer the TLS and client trust yourself.
 
 The bridge prints **bridge not started** and exits without replacing anything when the selected
@@ -142,7 +144,7 @@ or a tablet.
 
 | Option | |
 |---|---|
-| `--host address` | exact listening address; `127.0.0.1` by default; wildcard addresses are rejected |
+| `--host address` | exact listening address; `127.0.0.1` by default; wildcard addresses are rejected outside the public sandbox demo |
 | `--pin code` | administrator code for loopback use; command-line credentials are rejected in LAN mode |
 | `--operator-pin code` | distinct operator code for loopback use |
 | `--port n` | HTTP port, 8080 by default |
@@ -201,7 +203,9 @@ The [demo guide](docs/demo.md) covers Docker Compose, Kubernetes, reverse proxie
 
 Without codes, the bridge starts on loopback only. A LAN listener fails before binding unless it has
 TLS and two strong, distinct roles. WebSocket Origin and Host headers are matched independently
-against the configured endpoints; wildcard and missing browser origins are rejected on LAN. Public
+against the configured endpoints; wildcard and missing browser origins are rejected on LAN. The
+container demo is the only wildcard exception: it requires exact same-origin Host/Origin headers,
+hides stale physical records and refuses their add, probe, connect, remove and control paths. Public
 health is redacted. Raw frames, port paths and library data require administrator access.
 
 The bridge replaces each supplied access code with a separately salted, per-start scrypt derivation

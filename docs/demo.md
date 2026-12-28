@@ -20,6 +20,9 @@ The demo runs the bridge in **sandbox** mode (`--sandbox`), made for an instance
 
 - visitors reach only the emulated DSPs (inside the container) and demo DSPs: any other address is
   refused, so the instance gives no access to the network of the server;
+- the container binds its internal interfaces so Docker can publish the page, but the WebSocket
+  still requires its exact browser Host and Origin; stale physical LAN, USB or serial records are
+  hidden and refused on every device path;
 - *Search the network* lists the emulated DSPs without sending anything on the network; no USB or
   serial port is listed;
 - at most 8 devices in the list and 50 library entries.
@@ -90,10 +93,10 @@ patches:
 ## Behind a reverse proxy
 
 The interface keeps a WebSocket open on `/ws`. The proxy must pass it on (the `Upgrade` and
-`Connection` headers) and keep the `Host` header: the bridge only accepts pages served under the
-host name it is reached at. If your proxy changes it, give the public address to the bridge after
-`demo`: `demo --allow-origin https://dsp.example.org`. The bridge pings every screen every
-30 seconds, so a proxy that closes quiet connections after a minute or more is fine.
+`Connection` headers) and preserve the browser's `Host` header: the public sandbox requires Host
+and Origin to name exactly the same public endpoint. `--allow-origin` does not override this sandbox
+boundary. The bridge pings every screen every 30 seconds, so a proxy that closes quiet connections
+after a minute or more is fine.
 
 **Caddy**, with its automatic HTTPS certificate:
 

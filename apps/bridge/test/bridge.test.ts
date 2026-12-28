@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
-import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState } from '@dsp-studio/protocol';
+import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState, type SourceSpec } from '@dsp-studio/protocol';
 import { Hub, type DeviceInfo } from '../src/hub.ts';
 import { Library } from '../src/library.ts';
-import { hostAllowed, isLoopbackHost, originAllowed, sandboxOf, startServer } from '../src/server.ts';
+import { hostAllowed, isLoopbackHost, originAllowed, sameOriginHost, sandboxOf, startServer } from '../src/server.ts';
 import { listenerFailureMessage, loadSaved, parseArgs } from '../src/main.ts';
 
 type Msg = Record<string, unknown> & { t: string };
@@ -203,6 +203,10 @@ describe('bridge server (open access)', () => {
     expect(hostAllowed('192.168.1.5:8080', ['192.168.1.5:8080'])).toBe(true);
     expect(hostAllowed('evil.example', ['192.168.1.5:8080'])).toBe(false);
     expect(hostAllowed(undefined, ['192.168.1.5:8080'])).toBe(false);
+    expect(sameOriginHost('demo.example:8080', 'http://demo.example:8080', 'http:')).toBe(true);
+    expect(sameOriginHost('demo.example:8080', 'https://demo.example:8080', 'http:')).toBe(false);
+    expect(sameOriginHost('192.0.2.10:8080', 'http://evil.example:8080', 'http:')).toBe(false);
+    expect(sameOriginHost('demo.example:8080', undefined, 'http:')).toBe(false);
     expect(isLoopbackHost('127.0.0.1')).toBe(true);
     expect(isLoopbackHost('127.255.255.255')).toBe(true);
     expect(isLoopbackHost('::1')).toBe(true);
@@ -470,11 +474,15 @@ describe('bridge server (demo instance open to anyone)', () => {
     expect(sandboxOf([
       { spec: { kind: 'tcp', host: '127.0.0.1', port: 9761 }, label: 'DSP 206 émulé' },
       { spec: { kind: 'tcp', host: '127.0.0.1' } },
+      { spec: { kind: 'tcp', host: '192.168.1.101' }, label: 'physical DSP' },
       { spec: { kind: 'demo', model: 'dsp206' } },
     ])).toEqual({
       endpoints: [{ host: '127.0.0.1', port: 9761, name: 'DSP 206 émulé' }, { host: '127.0.0.1', port: 9761, name: 'Module Ethernet' }],
       maxDevices: 8, maxLibrary: 50, idleDisconnectMs: 120_000,
     });
+    expect(sandboxOf(Array.from({ length: 20 }, (_, i) => ({
+      spec: { kind: 'tcp' as const, host: `192.168.1.${i + 1}` }, label: `stale physical ${i}`,
+    }))).maxDevices).toBe(8);
   });
 
   it('says so, and searches the network without touching it', async () => {
@@ -509,6 +517,52 @@ describe('bridge server (demo instance open to anyone)', () => {
     expect(await c.req({ t: 'remove', key })).toMatchObject({ ok: true });
     expect(await c.req({ t: 'add', spec: EMULATED, label: 'DSP 206 émulé' })).toMatchObject({ ok: true });
     c.close();
+  });
+
+  it('hides and refuses preloaded physical LAN, USB and serial devices', async () => {
+    const isolatedDir = await mkdtemp(join(tmpdir(), 'dsp-bridge-sandbox-stale-'));
+    const isolatedLibrary = new Library(join(isolatedDir, 'lib'));
+    await isolatedLibrary.init();
+    const isolatedHub = new Hub();
+    const sources: SourceSpec[] = [
+      { kind: 'tcp', host: '192.168.1.101' },
+      { kind: 'usb', path: '\\\\?\\hid#physical' },
+      { kind: 'serial', path: 'COM99', baud: 115200 },
+    ];
+    const physical = sources.map((spec, i) => isolatedHub.add(spec, `physical ${i}`, false));
+    const isolatedSandbox = {
+      ...sandboxOf(sources.map((spec, i) => ({ spec, label: `physical ${i}` }))),
+      maxDevices: 1,
+    };
+    expect(isolatedSandbox.endpoints).toEqual([]);
+    const isolatedServer = await startServer({
+      port: 0, host: '127.0.0.1', webDir: null, library: isolatedLibrary, hub: isolatedHub,
+      sandbox: isolatedSandbox, log: () => {},
+    });
+    const c = new TestClient(`ws://127.0.0.1:${(isolatedServer.address() as AddressInfo).port}/ws`);
+    try {
+      await c.open();
+      const hello = (await c.req({ t: 'hello' })).value as { devices: DeviceInfo[] };
+      expect(hello.devices).toEqual([]);
+      for (let i = 0; i < sources.length; i++) {
+        expect(await c.req({ t: 'connect', key: physical[i].key })).toMatchObject({
+          ok: false, error: 'instance de démonstration : appareil physique indisponible',
+        });
+        expect(await c.req({ t: 'remove', key: physical[i].key })).toMatchObject({
+          ok: false, error: 'instance de démonstration : appareil physique indisponible',
+        });
+        expect((await c.req({ t: 'probe', spec: sources[i] })).ok).toBe(false);
+        expect((await c.req({ t: 'add', spec: sources[i] })).ok).toBe(false);
+      }
+      // Filtered stale records do not consume the public demo device quota.
+      expect(await c.req({ t: 'add', spec: { kind: 'demo', model: 'dsp206' } })).toMatchObject({ ok: true });
+      expect(await c.req({ t: 'add', spec: { kind: 'demo', model: 'dsp408' } })).toMatchObject({
+        ok: false, error: 'instance de démonstration : 1 appareils au plus',
+      });
+    } finally {
+      c.close(); isolatedServer.close(); await isolatedHub.close();
+      await rm(isolatedDir, { recursive: true, force: true });
+    }
   });
 
   it('keeps the library small', async () => {
@@ -606,6 +660,7 @@ describe('command line', () => {
   it('opens a demo instance to anyone with --sandbox or DSP_STUDIO_SANDBOX', () => {
     expect(parseArgs([]).sandbox).toBe(false);
     expect(parseArgs(['--sandbox']).sandbox).toBe(true);
+    expect(parseArgs(['--sandbox', '--host', '0.0.0.0'])).toMatchObject({ sandbox: true, host: '0.0.0.0' });
     process.env.DSP_STUDIO_SANDBOX = '1';
     try { expect(parseArgs([]).sandbox).toBe(true); } finally { delete process.env.DSP_STUDIO_SANDBOX; }
   });

@@ -1065,6 +1065,7 @@
  "DSP {0} émulé": "Emulated DSP {0}",
  "Instance de démonstration : seuls les appareils mémorisés et les DSP de démo sont accessibles.": "Demo instance: only the remembered devices and demo DSPs can be reached.",
  "instance de démonstration : seuls ses DSP émulés sont accessibles (Rechercher sur le réseau les affiche)": "demo instance: only its emulated DSPs can be reached (Search the network lists them)",
+ "instance de démonstration : appareil physique indisponible": "demo instance: physical device unavailable",
  "cet appareil est déjà dans la liste des appareils mémorisés": "this device is already in the remembered devices",
  "instance de démonstration : seuls ses DSP émulés et les DSP de démonstration sont accessibles": "demo instance: only its emulated DSPs and demo DSPs can be reached",
  "instance de démonstration : {0} appareils au plus": "demo instance: {0} devices at most",

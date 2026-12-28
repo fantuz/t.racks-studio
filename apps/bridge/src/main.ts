@@ -122,8 +122,8 @@ export function parseArgs(argv: string[]): Args {
       if (!/^https?:$/.test(u.protocol) || u.origin !== origin || u.username || u.password) throw new Error();
     } catch { fail(t('origine autorisée invalide : {0}', origin)); }
   }
-  if (isWildcardHost(a.host)) fail(t('une adresse d’écoute générique est interdite ; choisissez une adresse précise'));
-  if (!isLoopbackHost(a.host)) {
+  if (isWildcardHost(a.host) && !a.sandbox) fail(t('une adresse d’écoute générique est interdite ; choisissez une adresse précise'));
+  if (!isLoopbackHost(a.host) && !a.sandbox) {
     const strong = (p: string | undefined): boolean => !!p && /^[\x21-\x7e]{12,128}$/.test(p);
     if (pinInArgv || operatorPinInArgv) {
       fail(t('les codes d’une écoute réseau doivent venir des variables d’environnement, pas de la ligne de commande'));

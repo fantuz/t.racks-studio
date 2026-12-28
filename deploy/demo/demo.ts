@@ -19,8 +19,8 @@
 //                     access codes (none: every visitor can change every setting)
 //   PYTHON            Python of the emulator (python3)
 //
-// Other arguments go to the bridge, such as --allow-origin https://... when a proxy in front of the
-// demo changes the Host header (see `node apps/bridge/src/main.ts --help`).
+// Other arguments go to the bridge. A proxy must preserve the browser Host header: the public
+// sandbox requires Host and Origin to name the same endpoint.
 //
 // The firmware belongs to Thomann and is never part of the image: it is downloaded from Thomann's
 // site at the first start (emulator/fetch_firmware.py) and kept in DEMO_DIR/firmware. The download

@@ -28,9 +28,9 @@ describe('demo instance settings', () => {
     expect(readConfig({
       PORT: '9000', DEMO_DIR: '/data', DEMO_EMULATORS: 'none', DEMO_VIRTUAL: 'DSP206, 408 408',
       DEMO_RESET_AT: 'off', DEMO_IDLE_RESET: '0', PYTHON: '/opt/emulator/bin/python',
-    }, ['--allow-origin', 'https://dsp.example.org'])).toEqual({
+    }, ['--quiet'])).toEqual({
       port: 9000, dir: resolve('/data'), emulators: [], virtual: ['206', '408', '408'],
-      resetAt: null, idleMinutes: 0, python: '/opt/emulator/bin/python', bridgeArgs: ['--allow-origin', 'https://dsp.example.org'],
+      resetAt: null, idleMinutes: 0, python: '/opt/emulator/bin/python', bridgeArgs: ['--quiet'],
     });
     expect(() => readConfig({ DEMO_EMULATORS: '206,308' })).toThrow('DEMO_EMULATORS: unknown model "308"');
     expect(() => readConfig({ DEMO_IDLE_RESET: '-5' })).toThrow('DEMO_IDLE_RESET');

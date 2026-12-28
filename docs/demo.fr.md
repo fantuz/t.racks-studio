@@ -22,6 +22,9 @@ La démo fait tourner le pont en mode **bac à sable** (`--sandbox`), prévu pou
 
 - les visiteurs n’atteignent que les DSP émulés (dans le conteneur) et les DSP de démo : toute autre
   adresse est refusée, l’instance ne donne donc aucun accès au réseau du serveur ;
+- le conteneur écoute ses interfaces internes pour que Docker puisse publier la page, mais le
+  WebSocket exige toujours le Host et l’Origin exacts du navigateur ; tout ancien appareil LAN
+  physique, USB ou série est masqué et refusé sur chaque chemin d’accès ;
 - *Rechercher sur le réseau* liste les DSP émulés sans rien envoyer sur le réseau ; aucun port USB
   ou série n’est proposé ;
 - 8 appareils au plus dans la liste et 50 entrées dans la bibliothèque.
@@ -93,11 +96,10 @@ patches:
 ## Derrière un proxy inverse
 
 L’interface garde une WebSocket ouverte sur `/ws`. Le proxy doit la transmettre (en-têtes `Upgrade`
-et `Connection`) et garder l’en-tête `Host` : le pont n’accepte que les pages servies sous le nom
-d’hôte par lequel on l’atteint. Si votre proxy le change, donnez l’adresse publique au pont après
-`demo` : `demo --allow-origin https://dsp.example.org`. Le pont envoie un ping à chaque écran toutes
-les 30 secondes : un proxy qui ferme les connexions silencieuses au bout d’une minute ou plus ne
-gêne pas.
+et `Connection`) et préserver l’en-tête `Host` du navigateur : dans le bac à sable public, Host et
+Origin doivent désigner exactement le même point d’accès public. `--allow-origin` ne contourne pas
+cette limite. Le pont envoie un ping à chaque écran toutes les 30 secondes : un proxy qui ferme les
+connexions silencieuses au bout d’une minute ou plus ne gêne pas.
 
 **Caddy**, avec son certificat HTTPS automatique :
 

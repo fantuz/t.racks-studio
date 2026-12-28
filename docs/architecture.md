@@ -168,6 +168,9 @@ Sécurité :
 - le WebSocket n’accepte que l’origine exacte du pont ou celles données explicitement avec
   `--allow-origin` ; l’en-tête Host doit aussi désigner exactement l’écoute configurée, et les
   jokers sont refusés ;
+- la démo publique en conteneur est la seule exception d’écoute générique : Host et Origin doivent
+  y être identiques, et le bac à sable masque puis refuse tout ancien appareil LAN physique, USB ou
+  série ; seuls les émulateurs sur l’adresse de bouclage et les DSP synthétiques restent accessibles ;
 - l’état HTTP public est expurgé ; les trames brutes, chemins de ports et données de bibliothèque
   sont réservés à l’administrateur ;
 - les instantanés d’un lecteur ou opérateur ne contiennent que l’identifiant et l’adresse IP du
