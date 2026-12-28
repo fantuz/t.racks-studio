@@ -117,6 +117,10 @@ rejected. The bridge then requires a trusted certificate/key pair plus distinct 
 operator secrets of at least 12 printable characters. Until certificate onboarding is automated,
 keep the bridge on loopback unless you administer the TLS and client trust yourself.
 
+The bridge prints **bridge not started** and exits without replacing anything when the selected
+port is already occupied. Close the other listener or choose a different `--port`; refreshing the
+browser cannot start a bridge that failed this preflight.
+
 Then add your DSPs once, on the **Connection** screen. t.racks Studio remembers them: you connect to
 them and disconnect from them on that screen.
 

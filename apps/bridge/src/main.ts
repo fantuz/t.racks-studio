@@ -62,6 +62,17 @@ function fail(msg: string): never {
   process.exit(2);
 }
 
+/** A startup failure is reported before the process exits; no existing listener is replaced. */
+export function listenerFailureMessage(error: NodeJS.ErrnoException, port: number): string | null {
+  if (error.code === 'EADDRINUSE') {
+    return t("le pont n’a pas démarré : le port {0} est déjà utilisé ; aucun remplacement n’a été tenté (essayez --port 8081)", port);
+  }
+  if (error.code === 'EACCES') {
+    return t('le port {0} demande des droits supplémentaires (voir docs/raspberry-pi.md)', port);
+  }
+  return null;
+}
+
 export function parseArgs(argv: string[]): Args {
   const here = dirname(fileURLToPath(import.meta.url));
   const defWeb = resolve(here, '../../web/dist');
@@ -200,8 +211,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     pins: { admin: args.pin, operator: args.operatorPin }, sandbox, readOnly: args.readOnly,
     onDevicesChanged: persist, log,
   }).catch((e: NodeJS.ErrnoException) => {
-    if (e.code === 'EADDRINUSE') fail(t('le port {0} est déjà utilisé (essayez --port 8081)', args.port));
-    if (e.code === 'EACCES') fail(t('le port {0} demande des droits supplémentaires (voir docs/raspberry-pi.md)', args.port));
+    const message = listenerFailureMessage(e, args.port);
+    if (message) fail(message);
     throw e;
   });
   // startServer retains only per-start salted derivations.

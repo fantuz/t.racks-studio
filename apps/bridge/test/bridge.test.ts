@@ -10,7 +10,7 @@ import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState } from '@
 import { Hub, type DeviceInfo } from '../src/hub.ts';
 import { Library } from '../src/library.ts';
 import { hostAllowed, originAllowed, sandboxOf, startServer } from '../src/server.ts';
-import { loadSaved, parseArgs } from '../src/main.ts';
+import { listenerFailureMessage, loadSaved, parseArgs } from '../src/main.ts';
 
 type Msg = Record<string, unknown> & { t: string };
 
@@ -310,6 +310,30 @@ describe('bridge server (PIN roles)', () => {
 });
 
 describe('bridge server (read-only boundary)', () => {
+  it('does not replace an existing listener when the port is busy', async () => {
+    const firstDir = await mkdtemp(join(tmpdir(), 'dsp-bridge-busy-a-'));
+    const secondDir = await mkdtemp(join(tmpdir(), 'dsp-bridge-busy-b-'));
+    const firstHub = new Hub();
+    const secondHub = new Hub();
+    const first = await startServer({
+      port: 0, host: '127.0.0.1', webDir: null, library: new Library(firstDir), hub: firstHub, log: () => {},
+    });
+    const port = (first.address() as AddressInfo).port;
+    try {
+      await expect(startServer({
+        port, host: '127.0.0.1', webDir: null, library: new Library(secondDir), hub: secondHub, log: () => {},
+      })).rejects.toMatchObject({ code: 'EADDRINUSE' });
+      const health = await (await fetch(`http://127.0.0.1:${port}/api/health`)).json();
+      expect(health).toMatchObject({ ok: true });
+    } finally {
+      first.close();
+      await firstHub.close();
+      await secondHub.close();
+      await rm(firstDir, { recursive: true, force: true });
+      await rm(secondDir, { recursive: true, force: true });
+    }
+  });
+
   it('rejects unsafe direct listener options before binding', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-preflight-'));
     const library = new Library(join(dir, 'lib'));
@@ -319,7 +343,7 @@ describe('bridge server (read-only boundary)', () => {
     try {
       expect(() => startServer({ ...options, host: '0.0.0.0' })).toThrow('adresse d’écoute générique interdite');
       expect(() => startServer({ ...options, host: '0:0:0:0:0:0:0:0' })).toThrow('adresse d’écoute générique interdite');
-      expect(() => startServer({ ...options, host: '127.0.0.1', allowOrigins: ['*'] })).toThrow('origine autorisée invalide');
+      expect(() => startServer({ ...options, host: '127.0.0.1', allowOrigins: ['*'] })).toThrow(/origine autorisée invalide|invalid allowed origin/);
       expect(() => startServer({ ...options, host: '192.0.2.10' })).toThrow('TLS requis');
     } finally {
       await hub.close(); await rm(dir, { recursive: true, force: true });
@@ -548,6 +572,15 @@ describe('bridge server (heartbeat)', () => {
 });
 
 describe('command line', () => {
+  it('reports that a busy listener was not started or replaced', () => {
+    const busy = listenerFailureMessage(Object.assign(new Error('busy'), { code: 'EADDRINUSE' }), 8766);
+    expect(busy).toMatch(/n’a pas démarré|not started/);
+    expect(busy).toContain('8766');
+    expect(busy).toMatch(/aucun remplacement|not replaced/);
+    expect(listenerFailureMessage(Object.assign(new Error('denied'), { code: 'EACCES' }), 443)).toContain('443');
+    expect(listenerFailureMessage(new Error('other'), 8080)).toBeNull();
+  });
+
   it('parses the server options, PINs also from the environment', () => {
     const a = parseArgs(['--port', '9090', '--pin', '1234', '--operator-pin', '5678', '--data', '/tmp/tracks-test', '--quiet']);
     expect(a).toMatchObject({ port: 9090, pin: '1234', operatorPin: '5678', data: resolve('/tmp/tracks-test'), quiet: true });

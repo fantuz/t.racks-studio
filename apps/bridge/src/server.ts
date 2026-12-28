@@ -530,6 +530,9 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       return ok;
     },
   });
+  // ws mirrors HTTP-listener errors on the WebSocketServer. Handle that mirror so it cannot throw
+  // before the startup promise receives EADDRINUSE/EACCES from the underlying server.
+  wss.on('error', (error) => log(t('WebSocket : {0}', (error as Error).message)));
   // A ping every 30 s: a screen gone without closing its connection (a phone out of reach) is
   // dropped after a minute, and reverse proxies that close quiet connections keep this one open.
   const alive = new WeakSet<WebSocket>();
@@ -541,7 +544,11 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     }
   }, HEARTBEAT_MS);
   heartbeat.unref();
-  server.on('close', () => { clearInterval(heartbeat); if (idleTimer) clearTimeout(idleTimer); });
+  const stopTimers = (): void => {
+    clearInterval(heartbeat);
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  };
+  server.on('close', stopTimers);
 
   wss.on('connection', (ws, req) => {
     const c: Client = {
@@ -571,7 +578,17 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   });
 
   return new Promise((res, rej) => {
-    server.once('error', rej);
-    server.listen(o.port, o.host, () => res(server));
+    const failed = (error: Error): void => {
+      stopTimers();
+      // The WebSocket server is already attached, even though the TCP listener never opened.
+      // Close it explicitly so a busy port cannot leave a heartbeat or server handle behind.
+      try { wss.close(() => {}); } catch { /* the TCP server never reached listening */ }
+      rej(error);
+    };
+    server.once('error', failed);
+    server.listen(o.port, o.host, () => {
+      server.off('error', failed);
+      res(server);
+    });
   });
 }
