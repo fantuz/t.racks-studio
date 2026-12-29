@@ -3,7 +3,7 @@
 // from a static web host), and offers the same operations as the bridge.
 
 import {
-  callSession, DeviceProxy, DeviceSession, describeSource, Leveler, probeIds, restoreLevelerSettings, restoreLevelerTotals, sourceKey, validateAction, VirtualDsp,
+  callSession, DeviceProxy, DeviceSession, describeSource, Leveler, probeIds, restoreLevelerSettings, restoreLevelerTotals, sourceKey, validateAction, validateProbeMax, VirtualDsp,
   type Action, type DeviceInfo, type DeviceState, type FoundModule, type LevelerSettings, type LevelerState, type LevelerTotals, type ProxyHost, type ProxyOp,
   type ProxyReference, type ProxyState, type Role, type SessionSnapshot, type SourceSpec, type Transport,
 } from '@dsp-studio/protocol';
@@ -408,6 +408,7 @@ export class LocalBackend implements Backend {
   async discover(): Promise<FoundModule[]> { return []; }
   async ports(): Promise<PortsInfo> { return { usb: null, serial: null }; }
   async probe(spec: SourceSpec, max = 16): Promise<{ id: number; version: string }[]> {
+    max = validateProbeMax(max);
     // only for a granted USB / serial device that is not in use
     const key = this.sources.get(sourceKey(spec));
     if (!key) return [];

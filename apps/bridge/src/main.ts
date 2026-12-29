@@ -148,8 +148,20 @@ export function parseArgs(argv: string[], publicSandboxRequested = false): Args 
 }
 
 interface PublicSandboxMarker { version: 1; data: string; tokenHash: string }
+interface PrivateDirectory {
+  exact: string;
+  dev: number;
+  ino: number;
+  birthtimeMs: number;
+  handle: Awaited<ReturnType<typeof open>> | null;
+}
 
-async function privateDataDirectory(data: string): Promise<string> {
+const comparablePath = (path: string): string => {
+  const plain = path.replace(/^\\\\\?\\/, '');
+  return process.platform === 'win32' ? plain.toLowerCase() : plain;
+};
+
+async function privateDataDirectory(data: string): Promise<PrivateDirectory> {
   const exact = resolve(data);
   const st = await lstat(exact);
   const wrongOwner = typeof process.getuid === 'function' && st.uid !== process.getuid();
@@ -157,12 +169,40 @@ async function privateDataDirectory(data: string): Promise<string> {
     throw new Error('dossier de démonstration publique non privé');
   }
   const canonical = await realpath(exact);
-  const comparable = (path: string): string => {
-    const plain = path.replace(/^\\\\\?\\/, '');
-    return process.platform === 'win32' ? plain.toLowerCase() : plain;
-  };
-  if (comparable(canonical) !== comparable(exact)) throw new Error('dossier de démonstration publique non canonique');
-  return exact;
+  if (comparablePath(canonical) !== comparablePath(exact)) throw new Error('dossier de démonstration publique non canonique');
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(exact, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+    const opened = await handle.stat();
+    if (!opened.isDirectory() || opened.dev !== st.dev || opened.ino !== st.ino
+        || (st.birthtimeMs > 0 && opened.birthtimeMs !== st.birthtimeMs)) {
+      throw new Error('dossier de démonstration publique remplacé');
+    }
+  } catch (error) {
+    await handle?.close().catch(() => {});
+    // Windows does not consistently allow a directory to be opened as a file
+    // handle. The path is still checked before and immediately before minting.
+    if (process.platform !== 'win32') throw error;
+    handle = null;
+  }
+  return { exact, dev: st.dev, ino: st.ino, birthtimeMs: st.birthtimeMs, handle };
+}
+
+async function recheckPrivateDataDirectory(directory: PrivateDirectory): Promise<void> {
+  const [pathStat, canonical] = await Promise.all([lstat(directory.exact), realpath(directory.exact)]);
+  if (!pathStat.isDirectory() || pathStat.isSymbolicLink()
+      || pathStat.dev !== directory.dev || pathStat.ino !== directory.ino
+      || (directory.birthtimeMs > 0 && pathStat.birthtimeMs !== directory.birthtimeMs)
+      || comparablePath(canonical) !== comparablePath(directory.exact)) {
+    throw new Error('dossier de démonstration publique remplacé');
+  }
+  if (directory.handle) {
+    const opened = await directory.handle.stat();
+    if (!opened.isDirectory() || opened.dev !== pathStat.dev || opened.ino !== pathStat.ino
+        || (pathStat.birthtimeMs > 0 && opened.birthtimeMs !== pathStat.birthtimeMs)) {
+      throw new Error('dossier de démonstration publique remplacé');
+    }
+  }
 }
 
 /** Consume the one-use marker made by deploy/demo before any saved state is opened. */
@@ -170,17 +210,21 @@ export async function consumePublicSandbox(
   data: string,
   sandbox: boolean,
   token: string | undefined,
+  hooks: { beforeMint?: () => Promise<void> } = {},
 ): Promise<PublicSandboxCapability | undefined> {
   if (!token) return undefined;
   const marker = join(resolve(data), PUBLIC_SANDBOX_MARKER);
   const claim = `${marker}.claim-${process.pid}-${randomUUID()}`;
   let claimed = false;
   let deleted = false;
+  let directory: PrivateDirectory | null = null;
   try {
     if (!sandbox || !/^[A-Za-z0-9_-]{43}$/.test(token) || Buffer.from(token, 'base64url').length !== 32) {
       throw new Error('capacité de démonstration publique invalide');
     }
-    const canonical = await privateDataDirectory(data);
+    directory = await privateDataDirectory(data);
+    const canonical = directory.exact;
+    await recheckPrivateDataDirectory(directory);
     await rename(marker, claim);
     claimed = true;
     const pathStat = await lstat(claim);
@@ -214,6 +258,10 @@ export async function consumePublicSandbox(
       if (process.platform !== 'win32' && (await handle.stat()).nlink !== 0) {
         throw new Error('marqueur de démonstration publique encore lié');
       }
+      await hooks.beforeMint?.();
+      // The marker is gone, but authority is not minted until the still-open
+      // directory is proven to be the same canonical private directory.
+      await recheckPrivateDataDirectory(directory);
       return publicSandboxCapability();
     } finally { await handle.close(); }
   } catch (error) {
@@ -221,6 +269,7 @@ export async function consumePublicSandbox(
     throw error;
   } finally {
     if (claimed && !deleted) await unlink(claim).catch(() => {});
+    await directory?.handle?.close().catch(() => {});
   }
 }
 

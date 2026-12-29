@@ -22,6 +22,7 @@ import { LevelView } from '../views/LevelView.tsx';
 import { DjView } from '../views/DjView.tsx';
 import { ProxyView } from '../views/ProxyView.tsx';
 import { RemoteView } from '../views/RemoteView.tsx';
+import { topAccessUi } from '../ui/access.ts';
 import { ShareButton } from '../ui/QrShare.tsx';
 import { LANGS, t, tm, tx, type Lang } from '../i18n.tsx';
 
@@ -259,6 +260,8 @@ function TopBar(): React.JSX.Element {
   const pinRequired = useApp((s) => s.pinRequired);
   const mode = useApp((s) => s.mode);
   const sandbox = useApp((s) => s.sandbox);
+  const readOnly = useApp((s) => s.readOnly);
+  const access = topAccessUi(readOnly, mirror?.model?.control === 'read-only');
   return (
     <header className="top">
       <a className="brand" href={href('vue')} aria-label={t('t.racks Studio, accueil')}>
@@ -275,9 +278,10 @@ function TopBar(): React.JSX.Element {
       <div className="top-spacer" />
       {mode === 'local' && <Badge tone="muted" title={t('Le navigateur pilote directement le DSP')}>{t('Navigateur')}</Badge>}
       {sandbox && <DemoBadge />}
-      {mirror?.model?.control === 'read-only' && <Badge tone="warn">{t('Lecture seule')}</Badge>}
+      {access.badge === 'bridge' && <Badge tone="warn">{t('Pont en lecture seule')}</Badge>}
+      {access.badge === 'device' && <Badge tone="warn">{t('Lecture seule')}</Badge>}
       {mode === 'bridge' && <ShareButton />}
-      {(role !== 'admin' || pinRequired) && <RoleButton />}
+      {access.allowRoleChange && (role !== 'admin' || pinRequired) && <RoleButton />}
       {mirror && config && !mirror.readOnly && <HistoryButtons />}
     </header>
   );

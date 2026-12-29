@@ -3,6 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import os from 'node:os';
 import { join, resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { sandboxOf } from '../../apps/bridge/src/server.ts';
 import { nextAt, parseTime, readConfig, seedDevices } from './demo.ts';
 
@@ -58,5 +59,15 @@ describe('demo instance settings', () => {
       { host: '127.0.0.1', port: 9761, name: 'DSP 206 émulé' },
       { host: '127.0.0.1', port: 9762, name: 'DSP 408 émulé' },
     ]);
+  });
+
+  it('wires the allowlisted environment into every child-process path', async () => {
+    const source = await readFile(resolve('deploy/demo/demo.ts'), 'utf8');
+    expect(source).toMatch(/spawnSync\(this\.cfg\.python,[\s\S]*?env: this\.childEnv/);
+    expect(source).toMatch(/spawn\(this\.cfg\.python,[\s\S]*?env: \{ \.\.\.this\.childEnv, PYTHONUNBUFFERED: '1' \}/);
+    expect(source).toMatch(/new Child\(`dsp[\s\S]*?, pyEnv\)/);
+    expect(source).toMatch(/new Child\('bridge'[\s\S]*?bridgeChildEnv\(bridgeData, this\.childEnv, this\.bridgeSecrets\)/);
+    const childCalls = [...source.matchAll(/(?:spawnSync|spawn|new Child)\(/g)];
+    expect(childCalls).toHaveLength(5); // runtime, firmware, Child.start, emulator and bridge
   });
 });

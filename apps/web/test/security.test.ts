@@ -124,5 +124,11 @@ describe('web access-code storage', () => {
     } as never;
     const mirror = new DeviceMirror(fake, 'device_AbCdEfGhIjKlMnOpQrStUv', () => {});
     expect(mirror.readOnly).toBe(true);
+
+    const { remoteAccessUi, topAccessUi } = await import('../src/ui/access.ts');
+    expect(topAccessUi(true, false)).toEqual({ badge: 'bridge', allowRoleChange: false });
+    expect(topAccessUi(false, true)).toEqual({ badge: 'device', allowRoleChange: true });
+    expect(remoteAccessUi(true, false, true)).toEqual({ showRoleButton: false, message: 'immutable' });
+    expect(remoteAccessUi(false, false, true)).toEqual({ showRoleButton: true, message: 'pin' });
   });
 });

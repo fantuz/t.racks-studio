@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { access, chmod, copyFile, link, mkdtemp, mkdir, readFile, readdir, rename, symlink, unlink, writeFile, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { connect as netConnect, createServer as createNetServer, type AddressInfo } from 'node:net';
@@ -11,7 +12,7 @@ import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState, type Sou
 import { Hub, type DeviceInfo } from '../src/hub.ts';
 import { Library } from '../src/library.ts';
 import { Levelers } from '../src/leveler.ts';
-import { guardedHttpHandler, hostAllowed, isLoopbackHost, originAllowed, publicSandboxCapability, sameOriginHost, sandboxOf, startServer } from '../src/server.ts';
+import { guardedHttpHandler, hostAllowed, isLoopbackHost, originAllowed, publicSandboxCapability, sameOriginHost, sandboxOf, startServer, WebSocketAdmission, WS_RESOURCE_LIMITS } from '../src/server.ts';
 import {
   consumePublicSandbox, listenerFailureMessage, loadSaved, parseArgs, PUBLIC_SANDBOX_MARKER,
 } from '../src/main.ts';
@@ -269,6 +270,124 @@ describe('bridge server (open access)', () => {
     expect(await (await fetch(`${base}/api/health`)).json()).toMatchObject({ ok: true });
   });
 
+  it('bounds queued WebSocket work, cancels its probe and recovers cleanly', async () => {
+    const sockets = new Set<import('node:net').Socket>();
+    const stalled = createNetServer((socket) => {
+      sockets.add(socket);
+      socket.resume();
+      socket.on('close', () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolveListen) => stalled.listen(0, '127.0.0.1', resolveListen));
+    const probePort = (stalled.address() as AddressInfo).port;
+    const c = new TestClient(url);
+    try {
+      await c.open();
+      await c.req({ t: 'hello' });
+      for (const max of [0, 251, Infinity, '16']) {
+        expect(await c.req({ t: 'probe', spec: { kind: 'tcp', host: '127.0.0.1', port: probePort }, max })).toMatchObject({ ok: false, error: expect.stringContaining('invalide') });
+      }
+      expect(sockets.size).toBe(0); // invalid limits are rejected before opening a transport
+
+      c.ws.send(JSON.stringify({ t: 'probe', rid: 9_001, spec: { kind: 'tcp', host: '127.0.0.1', port: probePort }, max: 16 }));
+      await vi.waitFor(() => expect(sockets.size).toBe(1));
+      const almost = JSON.stringify({ t: 'unknown', padding: 'x'.repeat(3 * 1024 * 1024) });
+      c.ws.send(almost); c.ws.send(almost); c.ws.send(almost);
+      await new Promise<void>((resolveClose) => c.ws.once('close', () => resolveClose()));
+      await vi.waitFor(() => expect(sockets.size).toBe(0), { timeout: 5_000 });
+      expect(await (await fetch(`${base}/api/health`)).json()).toMatchObject({ ok: true });
+      const recovered = new TestClient(url);
+      await recovered.open();
+      expect(await recovered.req({ t: 'hello' })).toMatchObject({ ok: true });
+      recovered.close();
+    } finally {
+      c.close();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolveClose) => stalled.close(() => resolveClose()));
+    }
+  }, 15_000);
+
+  it('limits live connections and handshake bursts independently per address', () => {
+    const limits = { ...WS_RESOURCE_LIMITS, totalConnections: 2, connectionsPerIp: 1, handshakesPerMinute: 2 };
+    const admission = new WebSocketAdmission(limits);
+    expect(admission.allow('192.0.2.1', 1_000)).toBe(true);
+    admission.opened('192.0.2.1');
+    expect(admission.allow('192.0.2.1', 1_001)).toBe(false); // per-IP live limit
+    expect(admission.allow('192.0.2.2', 1_001)).toBe(true); // a separate address remains available
+    admission.opened('192.0.2.2');
+    expect(admission.allow('192.0.2.3', 1_002)).toBe(false); // global live limit
+    admission.closed('192.0.2.1');
+    expect(admission.allow('192.0.2.1', 1_003)).toBe(false); // third handshake in the minute
+    expect(admission.allow('192.0.2.1', 61_004)).toBe(true); // rate window expires
+  });
+
+  it('enforces the per-address live-connection limit and releases a closed slot', async () => {
+    const peers: TestClient[] = [];
+    try {
+      for (let i = 0; i < WS_RESOURCE_LIMITS.connectionsPerIp; i++) {
+        const peer = new TestClient(url);
+        await peer.open();
+        peers.push(peer);
+      }
+      const excess = new TestClient(url);
+      await expect(excess.open()).rejects.toThrow();
+      peers.pop()!.close();
+      await vi.waitFor(async () => expect((await (await fetch(`${base}/api/health`)).json() as { clients: number }).clients).toBe(WS_RESOURCE_LIMITS.connectionsPerIp - 1));
+      const replacement = new TestClient(url);
+      await replacement.open();
+      peers.push(replacement);
+    } finally {
+      for (const peer of peers) peer.close();
+      await vi.waitFor(async () => expect((await (await fetch(`${base}/api/health`)).json() as { clients: number }).clients).toBe(0));
+    }
+  });
+
+  it('coalesces telemetry under backpressure without dropping reliable RPC replies', async () => {
+    const c = new TestClient(url);
+    try {
+      await c.open();
+      await c.req({ t: 'hello' });
+      await c.req({ t: 'subscribe', key: KEY, debug: true });
+      const prefix = 'a'.repeat(600 * 1024);
+      hub.emit('frame', KEY, { dir: 'rx', hex: `${prefix}FIRST`, t: 1 });
+      hub.emit('frame', KEY, { dir: 'rx', hex: `${prefix}SECOND`, t: 2 });
+      const frame = await c.wait((m) => m.t === 'frame' && typeof m.hex === 'string' && m.hex.endsWith('SECOND'));
+      expect(frame.hex).not.toContain('FIRST');
+      expect(await c.req({ t: 'devices' })).toMatchObject({ ok: true });
+    } finally { c.close(); }
+  });
+
+  it('terminates a slow consumer rather than silently dropping large RPC results', async () => {
+    const c = new TestClient(url);
+    let id = '';
+    try {
+      await c.open();
+      await c.req({ t: 'hello' });
+      const saved = await c.req({
+        t: 'library.save', entry: { kind: 'scene', model: 'dsp206', name: 'Backpressure', data: { blob: 'x'.repeat(1_700_000) } },
+      });
+      id = String((saved.value as { id: string }).id);
+      const socket = (c.ws as unknown as { _socket: { pause(): void; resume(): void } })._socket;
+      const closed = new Promise<void>((resolveClose) => c.ws.once('close', () => resolveClose()));
+      socket.pause();
+      for (let rid = 20_000; rid < 20_010; rid++) c.ws.send(JSON.stringify({ t: 'library.get', id, rid }));
+      await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+      socket.resume();
+      await Promise.race([
+        closed,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('slow consumer remained connected')), 5_000)),
+      ]);
+      expect(await (await fetch(`${base}/api/health`)).json()).toMatchObject({ ok: true });
+      const recovered = new TestClient(url);
+      await recovered.open();
+      expect(await recovered.req({ t: 'hello' })).toMatchObject({ ok: true });
+      if (id) await recovered.req({ t: 'library.remove', id });
+      id = '';
+      recovered.close();
+    } finally {
+      c.close();
+    }
+  }, 15_000);
+
   it('turns unexpected async HTTP failures into one 500 and never rewrites a completed response', async () => {
     const log = vi.fn();
     const response = {
@@ -514,6 +633,68 @@ describe('bridge server (read-only boundary)', () => {
       levelers.close();
       await hub.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects an invalid port before read-only state and listeners, then retries cleanly', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-bad-port-'));
+    const hub = new Hub();
+    const device = hub.add({ kind: 'demo', model: 'dsp206' }, 'Port', false, { proxy: true });
+    const levelers = new Levelers(hub, null);
+    await levelers.init();
+    const before = hub.eventNames().map((name) => [name, hub.listenerCount(name)] as const);
+    try {
+      for (const port of [-1, 65_536, Infinity, '8080' as unknown as number]) {
+        expect(() => startServer({
+          port, host: '127.0.0.1', webDir: null, library: new Library(dir), hub, levelers,
+          readOnly: true, log: () => {},
+        })).toThrow('port invalide');
+        expect(hub.eventNames().map((name) => [name, hub.listenerCount(name)] as const)).toEqual(before);
+        expect(device.proxy.isSuspended).toBe(false);
+        expect(levelers.isReadOnly).toBe(false);
+      }
+      const retry = await startServer({
+        port: 0, host: '127.0.0.1', webDir: null, library: new Library(dir), hub, levelers,
+        readOnly: true, log: () => {},
+      });
+      retry.close();
+      await new Promise<void>((resolveClose) => retry.once('close', resolveClose));
+      expect(device.proxy.isSuspended).toBe(false);
+      expect(levelers.isReadOnly).toBe(false);
+      expect(hub.eventNames().map((name) => [name, hub.listenerCount(name)] as const)).toEqual(before);
+    } finally {
+      levelers.close(); await hub.close(); await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls back the same state when server.listen throws synchronously', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-listen-throw-'));
+    const hub = new Hub();
+    const device = hub.add({ kind: 'demo', model: 'dsp206' }, 'Throw', false, { proxy: true });
+    const levelers = new Levelers(hub, null);
+    await levelers.init();
+    const before = hub.eventNames().map((name) => [name, hub.listenerCount(name)] as const);
+    const listen = vi.spyOn(http.Server.prototype, 'listen').mockImplementationOnce(() => {
+      throw Object.assign(new Error('synthetic listen failure'), { code: 'ERR_INVALID_ARG_VALUE' });
+    });
+    try {
+      await expect(startServer({
+        port: 0, host: '127.0.0.1', webDir: null, library: new Library(dir), hub, levelers,
+        readOnly: true, log: () => {},
+      })).rejects.toThrow('synthetic listen failure');
+      expect(hub.eventNames().map((name) => [name, hub.listenerCount(name)] as const)).toEqual(before);
+      expect(device.proxy.isSuspended).toBe(false);
+      expect(levelers.isReadOnly).toBe(false);
+      listen.mockRestore();
+      const retry = await startServer({
+        port: 0, host: '127.0.0.1', webDir: null, library: new Library(dir), hub, levelers,
+        readOnly: true, log: () => {},
+      });
+      retry.close();
+      await new Promise<void>((resolveClose) => retry.once('close', resolveClose));
+      expect(hub.eventNames().map((name) => [name, hub.listenerCount(name)] as const)).toEqual(before);
+    } finally {
+      listen.mockRestore(); levelers.close(); await hub.close(); await rm(dir, { recursive: true, force: true });
     }
   });
 
@@ -1073,6 +1254,23 @@ describe('command line', () => {
         await chmod(publicMarker.marker, 0o644);
         await expect(consumePublicSandbox(first, true, publicMarker.token)).rejects.toThrow('non privé');
       }
+
+      // Replacing the data-directory path after the marker has been securely
+      // claimed still cannot mint authority. On Windows the open directory
+      // handle may prevent the rename itself, which is also a safe failure.
+      const swapDir = join(root, 'swap');
+      const swapOld = join(root, 'swap-old');
+      await mkdir(swapDir);
+      const swapGrant = createPublicSandboxGrant(swapDir);
+      await expect(consumePublicSandbox(swapDir, true, swapGrant.token, {
+        beforeMint: async () => {
+          await rename(swapDir, swapOld);
+          await mkdir(swapDir);
+          if (process.platform !== 'win32') await chmod(swapDir, 0o700);
+        },
+      })).rejects.toThrow();
+      const swapRecovery = createPublicSandboxGrant(swapDir);
+      expect(await consumePublicSandbox(swapDir, true, swapRecovery.token)).toBeDefined();
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

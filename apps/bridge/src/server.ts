@@ -9,10 +9,10 @@ import { readFile, stat } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { createSecureContext } from 'node:tls';
-import { WebSocketServer, type WebSocket } from 'ws';
+import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import { t } from '@dsp-studio/i18n';
 import {
-  callSession, canApply, canCall, describeSource, DSP_TCP_PORT, sourceKey, validateAction, validateSource, type Action, type FoundModule, type Role, type SessionSnapshot, type SourceSpec,
+  callSession, canApply, canCall, describeSource, DSP_TCP_PORT, sourceKey, validateAction, validateProbeMax, validateSource, type Action, type FoundModule, type Role, type SessionSnapshot, type SourceSpec,
 } from '@dsp-studio/protocol';
 import { discover, probeIds } from './discovery.ts';
 import { Hub, type DeviceInfo } from './hub.ts';
@@ -24,6 +24,63 @@ import { listSerial, listUsb, serialTransport, tcpTransport, usbTransport } from
 export const BRIDGE_VERSION = '0.1.0';
 export type { Role };
 const HEARTBEAT_MS = 30_000;
+export interface WebSocketResourceLimits {
+  maxPayloadBytes: number;
+  queuedMessages: number;
+  queuedBytes: number;
+  outboundSoftBytes: number;
+  outboundHardBytes: number;
+  totalConnections: number;
+  connectionsPerIp: number;
+  handshakesPerMinute: number;
+}
+export const WS_RESOURCE_LIMITS: Readonly<WebSocketResourceLimits> = Object.freeze({
+  maxPayloadBytes: 4 * 1024 * 1024,
+  queuedMessages: 24,
+  queuedBytes: 8 * 1024 * 1024,
+  outboundSoftBytes: 512 * 1024,
+  outboundHardBytes: 8 * 1024 * 1024,
+  totalConnections: 128,
+  connectionsPerIp: 16,
+  handshakesPerMinute: 120,
+});
+
+/** Small state machine shared by the live handshake and deterministic resource-limit tests. */
+export class WebSocketAdmission {
+  private readonly attempts = new Map<string, number[]>();
+  private readonly live = new Map<string, number>();
+  private total = 0;
+  private readonly limits: Readonly<WebSocketResourceLimits>;
+
+  constructor(limits = WS_RESOURCE_LIMITS) { this.limits = limits; }
+
+  allow(ip: string, now = Date.now()): boolean {
+    if (this.attempts.size >= 1_024) {
+      for (const [address, values] of this.attempts) {
+        const fresh = values.filter((at) => now - at < 60_000);
+        if (fresh.length) this.attempts.set(address, fresh); else this.attempts.delete(address);
+      }
+    }
+    const recent = (this.attempts.get(ip) ?? []).filter((at) => now - at < 60_000);
+    recent.push(now);
+    this.attempts.set(ip, recent);
+    return recent.length <= this.limits.handshakesPerMinute
+      && this.total < this.limits.totalConnections
+      && (this.live.get(ip) ?? 0) < this.limits.connectionsPerIp;
+  }
+
+  opened(ip: string): void {
+    this.total++;
+    this.live.set(ip, (this.live.get(ip) ?? 0) + 1);
+  }
+
+  closed(ip: string): void {
+    const count = this.live.get(ip) ?? 0;
+    if (count <= 0) return;
+    this.total = Math.max(0, this.total - 1);
+    if (count === 1) this.live.delete(ip); else this.live.set(ip, count - 1);
+  }
+}
 
 /**
  * Demo instance open to anyone (--sandbox): visitors may only use the Ethernet devices remembered
@@ -98,6 +155,13 @@ interface Client {
   name: string;
   subs: Set<string>;
   debug: Set<string>;
+  queuedMessages: number;
+  queuedBytes: number;
+  closed: boolean;
+  operations: Set<AbortController>;
+  telemetry: Map<string, string>;
+  telemetryBytes: number;
+  telemetryTimer: ReturnType<typeof setTimeout> | null;
 }
 
 const MIME: Record<string, string> = {
@@ -212,6 +276,9 @@ const credentialMatches = (value: unknown, stored: StoredCredential | null): Pro
 };
 
 export function startServer(o: ServerOptions): Promise<http.Server | https.Server> {
+  if (typeof o.port !== 'number' || !Number.isInteger(o.port) || o.port < 0 || o.port > 65_535) {
+    throw new Error('port invalide');
+  }
   const publicSandbox = isPublicSandbox(o.publicSandbox) && !!o.sandbox;
   if (o.publicSandbox && !publicSandbox) throw new Error('capacité de démonstration publique invalide');
   if (isWildcardHost(o.host) && !publicSandbox) throw new Error('adresse d’écoute générique interdite');
@@ -268,8 +335,75 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   // device key -> client (and its sequence number) whose action is being applied right now
   const origin = new Map<string, { client: number; seq: number }>();
 
+  const stopClient = (c: Client): void => {
+    if (c.closed) return;
+    c.closed = true;
+    for (const operation of c.operations) operation.abort();
+    c.operations.clear();
+    c.telemetry.clear();
+    c.telemetryBytes = 0;
+    if (c.telemetryTimer) { clearTimeout(c.telemetryTimer); c.telemetryTimer = null; }
+    try { c.ws.terminate(); } catch { /* already closed */ }
+  };
+  const telemetryKey = (msg: unknown): string | null => {
+    if (!msg || typeof msg !== 'object') return null;
+    const value = msg as { t?: unknown; key?: unknown };
+    return ['meters', 'snapshot', 'frame'].includes(String(value.t)) ? `${String(value.t)}:${String(value.key ?? '')}` : null;
+  };
+  const rememberTelemetry = (c: Client, key: string, payload: string): void => {
+    const old = c.telemetry.get(key);
+    const next = c.telemetryBytes - (old ? Buffer.byteLength(old) : 0) + Buffer.byteLength(payload);
+    if (next >= WS_RESOURCE_LIMITS.outboundHardBytes) { stopClient(c); return; }
+    c.telemetry.set(key, payload);
+    c.telemetryBytes = next;
+  };
+  const writeSocket = (c: Client, payload: string): void => {
+    try { c.ws.send(payload, (error) => { if (error) stopClient(c); }); } catch { stopClient(c); }
+  };
+  const flushTelemetry = (c: Client): void => {
+    c.telemetryTimer = null;
+    if (c.closed || c.ws.readyState !== c.ws.OPEN) { c.telemetry.clear(); c.telemetryBytes = 0; return; }
+    if (c.ws.bufferedAmount >= WS_RESOURCE_LIMITS.outboundHardBytes) { stopClient(c); return; }
+    if (c.ws.bufferedAmount >= WS_RESOURCE_LIMITS.outboundSoftBytes) {
+      c.telemetryTimer = setTimeout(() => flushTelemetry(c), 25);
+      c.telemetryTimer.unref?.();
+      return;
+    }
+    const pending = [...c.telemetry.entries()];
+    c.telemetry.clear();
+    c.telemetryBytes = 0;
+    for (const [pendingKey, payload] of pending) {
+      if (c.ws.bufferedAmount > 0 && c.ws.bufferedAmount + Buffer.byteLength(payload) >= WS_RESOURCE_LIMITS.outboundSoftBytes) {
+        rememberTelemetry(c, pendingKey, payload);
+        if (c.closed) return;
+        continue;
+      }
+      writeSocket(c, payload);
+    }
+    if (c.telemetry.size) {
+      c.telemetryTimer = setTimeout(() => flushTelemetry(c), 25);
+      c.telemetryTimer.unref?.();
+    }
+  };
   const send = (c: Client, msg: unknown): void => {
-    if (c.ws.readyState === c.ws.OPEN) c.ws.send(JSON.stringify(msg));
+    if (c.closed || c.ws.readyState !== c.ws.OPEN) return;
+    let payload: string;
+    try { payload = JSON.stringify(msg); } catch { stopClient(c); return; }
+    const size = Buffer.byteLength(payload);
+    const key = telemetryKey(msg);
+    if (key && c.ws.bufferedAmount + size >= WS_RESOURCE_LIMITS.outboundSoftBytes) {
+      rememberTelemetry(c, key, payload);
+      if (c.closed) return;
+      if (!c.telemetryTimer) {
+        c.telemetryTimer = setTimeout(() => flushTelemetry(c), 25);
+        c.telemetryTimer.unref?.();
+      }
+      return;
+    }
+    // Reliable replies and state changes are never silently discarded. A peer
+    // that cannot receive them is disconnected so all of its pending RPCs fail.
+    if (c.ws.bufferedAmount + size >= WS_RESOURCE_LIMITS.outboundHardBytes) { stopClient(c); return; }
+    writeSocket(c, payload);
   };
   const infoFor = (c: Client, info: DeviceInfo): DeviceInfo => {
     const device = o.hub.get(info.key);
@@ -470,7 +604,8 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     host: e.host, port: e.port === DSP_TCP_PORT ? undefined : e.port, name: e.name, mac: '', via: 'tcp',
   }));
 
-  async function handle(c: Client, m: Record<string, unknown>): Promise<unknown> {
+  async function handle(c: Client, m: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+    if (signal.aborted) throw Object.assign(new Error('requête annulée'), { name: 'AbortError' });
     switch (m.t) {
       case 'hello': {
         const oldRole = c.role;
@@ -597,11 +732,12 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       case 'ports': needAdmin(c); return sb ? { usb: [], serial: [] } : { usb: await listUsb(), serial: await listSerial() };
       case 'probe': {
         needAdmin(c);
+        const max = validateProbeMax(m.max);
         const spec = validateSource(m.spec);
         sandboxed(spec, 'probe');
         const t = spec.kind === 'tcp' ? await tcpTransport(spec.host, spec.port) : spec.kind === 'usb' ? await usbTransport(spec.path) : spec.kind === 'serial' ? await serialTransport(spec.path, spec.baud) : null;
         if (!t) return [];
-        try { return await probeIds(t, Number(m.max ?? 16)); } finally { await t.close(); }
+        try { return await probeIds(t, max, { signal }); } finally { await t.close(); }
       }
       case 'library.list': needAdmin(c); return o.library.list();
       case 'library.get': needAdmin(c); return o.library.get(String(m.id));
@@ -660,9 +796,12 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   };
   const ownHosts = (): string[] => ownOrigins().map((origin) => new URL(origin).host);
 
+  const admission = new WebSocketAdmission();
   const wss = new WebSocketServer({
-    server, path: '/ws', maxPayload: 4 * 1024 * 1024,
+    server, path: '/ws', maxPayload: WS_RESOURCE_LIMITS.maxPayloadBytes,
     verifyClient: (info: { origin: string; req: http.IncomingMessage }) => {
+      const ip = info.req.socket.remoteAddress ?? '?';
+      const admitted = admission.allow(ip);
       const networkSandbox = publicSandbox && !isLoopbackHost(o.host);
       const ok = networkSandbox
         ? sameOriginHost(info.req.headers.host, info.origin || undefined, o.tls ? 'https:' : 'http:')
@@ -673,7 +812,8 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
           isLoopbackHost(o.host),
         );
       if (!ok) log(`connexion refusée depuis l'origine ${info.origin}`);
-      return ok;
+      if (!admitted) log(`connexion WebSocket limitée depuis ${ip}`);
+      return ok && admitted;
     },
   });
   // ws mirrors HTTP-listener errors on the WebSocketServer. Handle that mirror so it cannot throw
@@ -708,10 +848,13 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   server.on('close', cleanup);
 
   wss.on('connection', (ws, req) => {
+    const ip = req.socket.remoteAddress ?? '?';
     const c: Client = {
-      id: nextId++, ip: req.socket.remoteAddress ?? '?', ws, role: pinRequired ? 'viewer' : 'admin',
-      name: '', subs: new Set(), debug: new Set(),
+      id: nextId++, ip, ws, role: pinRequired ? 'viewer' : 'admin',
+      name: '', subs: new Set(), debug: new Set(), queuedMessages: 0, queuedBytes: 0, closed: false,
+      operations: new Set(), telemetry: new Map(), telemetryBytes: 0, telemetryTimer: null,
     };
+    admission.opened(ip);
     clients.set(c.id, c);
     connections++;
     nobodyLeft();
@@ -723,22 +866,50 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     });
     log(`client ${c.id} connecté (${req.socket.remoteAddress})`);
     let messages: Promise<void> = Promise.resolve();
-    ws.on('message', (raw) => {
-      messages = messages.then(async () => {
-        let parsed: unknown;
-        try { parsed = JSON.parse(String(raw)); } catch { return; }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-        const m = parsed as Record<string, unknown>;
-        const rid = m.rid;
+    ws.on('message', (raw: RawData) => {
+      const bytes = Array.isArray(raw) ? raw.reduce((sum, part) => sum + part.byteLength, 0) : raw.byteLength;
+      if (c.closed || c.queuedMessages + 1 > WS_RESOURCE_LIMITS.queuedMessages || c.queuedBytes + bytes > WS_RESOURCE_LIMITS.queuedBytes) {
+        stopClient(c);
+        return;
+      }
+      c.queuedMessages++;
+      c.queuedBytes += bytes;
+      const processMessage = async (): Promise<void> => {
         try {
-          const value = await handle(c, m);
-          if (rid !== undefined) send(c, { t: 'result', rid, ok: true, value });
-        } catch (error) {
-          if (rid !== undefined) send(c, { t: 'result', rid, ok: false, error: (error as Error).message });
+          if (c.closed) return;
+          let parsed: unknown;
+          try { parsed = JSON.parse(String(raw)); } catch { return; }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+          const m = parsed as Record<string, unknown>;
+          const rid = m.rid;
+          const operation = new AbortController();
+          c.operations.add(operation);
+          try {
+            const value = await handle(c, m, operation.signal);
+            if (rid !== undefined) send(c, { t: 'result', rid, ok: true, value });
+          } catch (error) {
+            if (rid !== undefined) send(c, { t: 'result', rid, ok: false, error: (error as Error).message });
+          } finally { c.operations.delete(operation); }
+        } finally {
+          c.queuedMessages = Math.max(0, c.queuedMessages - 1);
+          c.queuedBytes = Math.max(0, c.queuedBytes - bytes);
         }
-      }, () => undefined);
+      };
+      messages = messages.then(processMessage, processMessage);
     });
-    ws.on('close', () => { clients.delete(c.id); log(`client ${c.id} parti`); nobodyLeft(); });
+    ws.on('close', () => {
+      const wasOpen = clients.delete(c.id);
+      if (wasOpen) admission.closed(c.ip);
+      c.closed = true;
+      for (const operation of c.operations) operation.abort();
+      c.operations.clear();
+      c.telemetry.clear();
+      c.telemetryBytes = 0;
+      if (c.telemetryTimer) clearTimeout(c.telemetryTimer);
+      c.telemetryTimer = null;
+      log(`client ${c.id} parti`);
+      nobodyLeft();
+    });
     send(c, {
       t: 'welcome', id: c.id, version: BRIDGE_VERSION,
       pinRequired, readOnly: o.readOnly === true,
@@ -754,9 +925,14 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       rej(error);
     };
     server.once('error', failed);
-    server.listen(o.port, o.host, () => {
+    try {
+      server.listen(o.port, o.host, () => {
+        server.off('error', failed);
+        res(server);
+      });
+    } catch (error) {
       server.off('error', failed);
-      res(server);
-    });
+      failed(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 }

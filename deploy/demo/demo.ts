@@ -29,7 +29,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -81,25 +81,67 @@ export function createPublicSandboxGrant(data: string): { token: string; marker:
     throw new Error('public demo data directory must be a canonical private directory');
   }
   if (typeof process.getuid === 'function' && before.uid !== process.getuid()) throw new Error('public demo data directory has the wrong owner');
-  chmodSync(exact, 0o700);
-  const st = lstatSync(exact);
-  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) throw new Error('public demo data directory is not private');
+  let directoryFd: number | null = null;
   try {
+    try {
+      directoryFd = openSync(exact, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+      const opened = fstatSync(directoryFd);
+      if (!opened.isDirectory() || opened.dev !== before.dev || opened.ino !== before.ino
+          || (before.birthtimeMs > 0 && opened.birthtimeMs !== before.birthtimeMs)) {
+        throw new Error('public demo data directory was replaced');
+      }
+      fchmodSync(directoryFd, 0o700);
+    } catch (error) {
+      if (directoryFd !== null) { closeSync(directoryFd); directoryFd = null; }
+      if (process.platform !== 'win32') throw error;
+      chmodSync(exact, 0o700);
+    }
+    const st = lstatSync(exact);
+    if (!st.isDirectory() || st.isSymbolicLink() || st.dev !== before.dev || st.ino !== before.ino
+        || (before.birthtimeMs > 0 && st.birthtimeMs !== before.birthtimeMs)
+        || realpathSync(exact) !== exact || (process.platform !== 'win32' && (st.mode & 0o077) !== 0)) {
+      throw new Error('public demo data directory was replaced or is not private');
+    }
     const old = lstatSync(marker);
     const wrongOwner = typeof process.getuid === 'function' && old.uid !== process.getuid();
     if (!old.isFile() || old.isSymbolicLink() || old.nlink !== 1 || wrongOwner || (process.platform !== 'win32' && (old.mode & 0o077) !== 0)) {
       throw new Error('existing public demo marker is not a private regular file');
     }
     rmSync(marker);
+    writeFileSync(marker, JSON.stringify({ version: 1, data: exact, tokenHash }), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    const created = lstatSync(marker);
+    const current = lstatSync(exact);
+    const createdWrongOwner = typeof process.getuid === 'function' && created.uid !== process.getuid();
+    const opened = directoryFd === null ? current : fstatSync(directoryFd);
+    if (!created.isFile() || created.isSymbolicLink() || created.nlink !== 1 || createdWrongOwner
+        || (process.platform !== 'win32' && (created.mode & 0o077) !== 0)
+        || current.dev !== before.dev || current.ino !== before.ino
+        || (before.birthtimeMs > 0 && current.birthtimeMs !== before.birthtimeMs)
+        || opened.dev !== current.dev || opened.ino !== current.ino
+        || (current.birthtimeMs > 0 && opened.birthtimeMs !== current.birthtimeMs)
+        || realpathSync(exact) !== exact) {
+      rmSync(marker, { force: true });
+      throw new Error('public demo marker or data directory was replaced');
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-  writeFileSync(marker, JSON.stringify({ version: 1, data: exact, tokenHash }), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-  const created = lstatSync(marker);
-  const wrongOwner = typeof process.getuid === 'function' && created.uid !== process.getuid();
-  if (!created.isFile() || created.isSymbolicLink() || created.nlink !== 1 || wrongOwner || (process.platform !== 'win32' && (created.mode & 0o077) !== 0)) {
-    rmSync(marker, { force: true });
-    throw new Error('public demo marker was not created as a private regular file');
+    // No previous marker: revalidate the directory immediately before the
+    // exclusive marker creation below.
+    const current = lstatSync(exact);
+    if (current.dev !== before.dev || current.ino !== before.ino
+        || (before.birthtimeMs > 0 && current.birthtimeMs !== before.birthtimeMs)
+        || realpathSync(exact) !== exact) {
+      throw new Error('public demo data directory was replaced');
+    }
+    writeFileSync(marker, JSON.stringify({ version: 1, data: exact, tokenHash }), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    const created = lstatSync(marker);
+    const wrongOwner = typeof process.getuid === 'function' && created.uid !== process.getuid();
+    if (!created.isFile() || created.isSymbolicLink() || created.nlink !== 1 || wrongOwner || (process.platform !== 'win32' && (created.mode & 0o077) !== 0)) {
+      rmSync(marker, { force: true });
+      throw new Error('public demo marker was not created as a private regular file');
+    }
+  } finally {
+    if (directoryFd !== null) closeSync(directoryFd);
   }
   return { token, marker };
 }
@@ -289,7 +331,7 @@ export class Demo {
 
   private emulatorReady(): boolean {
     if (this.runtime === null) {
-      this.runtime = spawnSync(this.cfg.python, ['-c', 'import unicorn'], { stdio: 'ignore' }).status === 0;
+      this.runtime = spawnSync(this.cfg.python, ['-c', 'import unicorn'], { stdio: 'ignore', env: this.childEnv }).status === 0;
       if (!this.runtime && this.cfg.emulators.length) {
         log(`the firmware emulator needs Python 3 with unicorn (${this.cfg.python} -m pip install unicorn): demo DSPs only`);
       }

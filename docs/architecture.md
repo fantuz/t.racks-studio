@@ -169,6 +169,10 @@ Sécurité :
 - le WebSocket n’accepte que l’origine exacte du pont ou celles données explicitement avec
   `--allow-origin` ; l’en-tête Host doit aussi désigner exactement l’écoute configurée, et les
   jokers sont refusés ;
+- les connexions et tentatives d’ouverture sont bornées globalement et par adresse ; chaque écran
+  a des plafonds de messages et d’octets en attente. Sa fermeture annule les sondages en cours et
+  ferme leur transport ; sous pression, seuls les vumètres, instantanés et trames de diagnostic sont
+  regroupés, tandis qu’une réponse RPC qui ne peut plus être livrée ferme explicitement la connexion ;
 - la démo publique en conteneur est la seule exception d’écoute générique : Host et Origin doivent
   y être identiques, et le bac à sable masque puis refuse tout ancien appareil LAN physique, USB ou
   série ; seuls les émulateurs sur l’adresse de bouclage et les DSP synthétiques restent accessibles ;
@@ -189,7 +193,8 @@ Sécurité :
 - `--read-only` interdit toute modification, même à l’administrateur, et les modèles déclarés en
   lecture seule refusent toujours les commandes d’écriture ; le gain automatique, le relais proxy
   et l’enregistrement de l’état du pont sont suspendus pendant cette exécution, sans création,
-  migration ni vidage de fichiers ; l’interface masque aussi chaque chemin d’écriture ; la lecture de tous
+  migration ni vidage de fichiers ; l’interface affiche ce mode global, masque chaque chemin
+  d’écriture et ne propose pas un code opérateur comme issue ; la lecture de tous
   les presets et le téléchargement complet sont aussi refusés car ils rappellent des presets ;
 - chaque argument reçu est vérifié (`rpc.ts`) avant d’atteindre la session.
 

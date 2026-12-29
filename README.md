@@ -211,6 +211,13 @@ data directory; the marker is atomically claimed and deleted before authority is
 starters cannot reuse it. `--sandbox` by itself never relaxes LAN preflight. Public health is redacted. Raw
 frames, port paths and library data require administrator access.
 
+WebSocket admission is limited globally, per source address and by handshake rate. Each client also
+has bounded queued-message and byte budgets. Disconnecting cancels an active device-ID probe and
+closes its transport. Under outbound pressure, only telemetry is coalesced; an RPC result that can
+no longer be delivered terminates the connection so the caller observes failure rather than a
+silently missing reply. Probe counts are strict integers from 1 through 250 and have an overall
+deadline on both bridge and browser transports.
+
 The bridge replaces each supplied access code with a separately salted, per-start scrypt derivation
 and verifies attempts with constant-time digest comparison. Attempts are serialized per source
 address, while an anonymous viewer hello performs no password derivation. The browser keeps a successful code only
@@ -224,7 +231,8 @@ devices use the same persisted opaque identity scheme; their transport keys rema
 `--read-only` adds a server-wide guard, and a DSP whose model capability is read-only inherits the
 same device-write guard even without that switch. It also suspends automatic gain, proxy relay and
 bridge-state persistence for that run without creating, migrating or flushing data files; the web
-client removes every write control as soon as it receives this global capability. Whole-unit and all-preset downloads are blocked in read-only
+client shows the bridge-wide immutable state, removes every write control and no longer suggests
+that an operator PIN could unlock it. Whole-unit and all-preset downloads are blocked in read-only
 mode because affected firmware performs them by recalling presets. Automated certificate generation
 and cookie-based LAN sessions remain future hardening work.
 
