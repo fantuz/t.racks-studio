@@ -22,9 +22,17 @@ La démo fait tourner le pont en mode **bac à sable** (`--sandbox`), prévu pou
 
 - les visiteurs n’atteignent que les DSP émulés (dans le conteneur) et les DSP de démo : toute autre
   adresse est refusée, l’instance ne donne donc aucun accès au réseau du serveur ;
+- le conteneur écoute ses interfaces internes pour que Docker puisse publier la page, mais le
+  WebSocket exige toujours le Host et l’Origin exacts du navigateur ; tout ancien appareil LAN
+  physique, USB ou série est masqué et refusé sur chaque chemin d’accès ;
+- chaque processus pont reçoit dans son environnement une nouvelle capacité de 256 bits et consomme
+  avant toute lecture ou écoute un marqueur privé, utilisable une seule fois et lié au dossier
+  d’exécution recréé ; ce marqueur est revendiqué atomiquement puis supprimé avant d’accorder la
+  capacité, donc deux démarrages concurrents ne peuvent pas le partager ; `--sandbox` seul ne permet pas une écoute publique ;
 - *Rechercher sur le réseau* liste les DSP émulés sans rien envoyer sur le réseau ; aucun port USB
   ou série n’est proposé ;
-- 8 appareils au plus dans la liste et 50 entrées dans la bibliothèque.
+- 8 appareils au plus dans la liste et 50 entrées (100 Mo) dans la bibliothèque ; les écritures
+  simultanées, y compris les références du mode proxy, partagent le même quota atomique.
 
 Il n’y a pas de code d’accès par défaut : chaque visiteur peut changer tous les réglages des DSP de
 la démo, c’est le principe. `DSP_STUDIO_PIN` réserve les réglages à vous seul (les visiteurs ne
@@ -32,7 +40,10 @@ peuvent alors que regarder), `DSP_STUDIO_OPERATOR_PIN` leur laisse les volumes, 
 presets.
 
 Le conteneur tourne sans privilège (utilisateur `node`, uid 1000), fonctionne avec un système de
-fichiers en lecture seule et n’écrit que dans `/data`.
+fichiers en lecture seule et n’écrit que dans `/data`. Les codes administrateur/opérateur et la
+capacité à usage unique ne sont transmis qu’au processus pont ; les téléchargeurs et émulateurs ne
+reçoivent qu’une petite liste blanche de variables d’environnement multiplateforme, jamais
+l’environnement complet du processus parent.
 
 **Le firmware appartient à Thomann** et ne fait pas partie de l’image. Au premier démarrage, le
 conteneur le télécharge en arrière-plan depuis le site de Thomann (`fast-images.static-thomann.de`,
@@ -93,11 +104,15 @@ patches:
 ## Derrière un proxy inverse
 
 L’interface garde une WebSocket ouverte sur `/ws`. Le proxy doit la transmettre (en-têtes `Upgrade`
-et `Connection`) et garder l’en-tête `Host` : le pont n’accepte que les pages servies sous le nom
-d’hôte par lequel on l’atteint. Si votre proxy le change, donnez l’adresse publique au pont après
-`demo` : `demo --allow-origin https://dsp.example.org`. Le pont envoie un ping à chaque écran toutes
-les 30 secondes : un proxy qui ferme les connexions silencieuses au bout d’une minute ou plus ne
-gêne pas.
+et `Connection`) et préserver l’en-tête `Host` du navigateur : dans le bac à sable public, Host et
+Origin doivent désigner exactement le même point d’accès public. `--allow-origin` ne contourne pas
+cette limite. Le pont envoie un ping à chaque écran toutes les 30 secondes : un proxy qui ferme les
+connexions silencieuses au bout d’une minute ou plus ne gêne pas.
+
+Le pont public peut rester en HTTP derrière le proxy : il accepte l’Origin `https:` du navigateur
+uniquement si cet Origin et le Host préservé désignent exactement le même hôte et le même port public
+effectif. Si le pont termine lui-même HTTPS, seuls les Origins HTTPS sont admis. Hôtes étrangers,
+identifiants dans l’URL, chemins, Origin absent et autres protocoles sont refusés.
 
 **Caddy**, avec son certificat HTTPS automatique :
 

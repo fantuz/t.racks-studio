@@ -2,7 +2,7 @@
 // dialogs. A tiny external store read with useSyncExternalStore.
 
 import { useSyncExternalStore } from 'react';
-import type { DeviceConfig, DeviceInfo, Role, SessionSnapshot } from '@dsp-studio/protocol';
+import { MODELS, type DeviceConfig, type DeviceInfo, type Role, type SessionSnapshot } from '@dsp-studio/protocol';
 import { BridgeBackend, defaultBridgeUrl } from '../client/bridge.ts';
 import { LocalBackend } from '../client/local.ts';
 import { DeviceMirror } from '../client/mirror.ts';
@@ -16,7 +16,6 @@ export interface Prefs {
   theme: 'auto' | 'dark' | 'light';
   /** bridge to use when the app is not served by a bridge ('' = none, browser mode) */
   bridgeUrl: string;
-  pin: string;
   clientName: string;
   lastDevice: string;
   /** keyboard / gesture hints in the editors */
@@ -35,7 +34,7 @@ export interface LogLine { at: number; kind: Toast['kind']; text: string }
 
 export type Dialog =
   | { kind: 'confirm'; title: string; message: string; ok: string; danger: boolean; resolve: (v: boolean) => void }
-  | { kind: 'prompt'; title: string; message?: string; label: string; value: string; maxLength?: number; inputMode?: 'text' | 'numeric'; ok: string; resolve: (v: string | null) => void };
+  | { kind: 'prompt'; title: string; message?: string; label: string; value: string; maxLength?: number; inputMode?: 'text' | 'numeric'; secret: boolean; ok: string; resolve: (v: string | null) => void };
 
 export interface AppState {
   backend: Backend | null;
@@ -45,6 +44,8 @@ export interface AppState {
   status: BackendStatus | 'starting';
   role: Role;
   pinRequired: boolean;
+  /** bridge-wide immutable mode */
+  readOnly: boolean;
   /** demo instance open to anyone (bridge --sandbox) */
   sandbox: boolean;
   devices: DeviceInfo[];
@@ -60,12 +61,24 @@ export interface AppState {
 }
 
 const PREFS_KEY = 'dsp-studio.prefs';
-const defaults: Prefs = { theme: 'auto', bridgeUrl: '', pin: '', clientName: '', lastDevice: '', hints: true, expert: false, seen: [], lang: '' };
+const defaults: Prefs = { theme: 'auto', bridgeUrl: '', clientName: '', lastDevice: '', hints: true, expert: false, seen: [], lang: '' };
+const safeLastDevice = (value: unknown): string => (
+  typeof value === 'string' && /^device_[A-Za-z0-9_-]{22}$/.test(value) ? value : ''
+);
 function loadPrefs(): Prefs {
-  try { return { ...defaults, ...(JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<Prefs>) }; } catch { return { ...defaults }; }
+  try {
+    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<Prefs> & { pin?: unknown };
+    const { pin: _legacyPin, ...safe } = raw;
+    const prefs = { ...defaults, ...safe, lastDevice: safeLastDevice(safe.lastDevice) };
+    if ('pin' in raw || prefs.lastDevice !== safe.lastDevice) savePrefs(prefs); // erase credentials and transport-derived legacy keys
+    return prefs;
+  } catch { return { ...defaults }; }
 }
 function savePrefs(p: Prefs): void {
-  try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* private mode */ }
+  try {
+    const { pin: _pin, ...safe } = p as Prefs & { pin?: unknown };
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ ...safe, lastDevice: safeLastDevice(safe.lastDevice) }));
+  } catch { /* private mode */ }
 }
 
 /** The chosen language, or the first one of the browser's list that the app speaks (English otherwise). */
@@ -78,7 +91,7 @@ function applyLang(l: Lang | ''): Lang {
 
 const initialPrefs = loadPrefs();
 let state: AppState = {
-  backend: null, mode: null, served: false, status: 'starting', role: 'viewer', pinRequired: false, sandbox: false, devices: [], current: null, mirror: null,
+  backend: null, mode: null, served: false, status: 'starting', role: 'viewer', pinRequired: false, readOnly: false, sandbox: false, devices: [], current: null, mirror: null,
   toasts: [], journal: [], dialog: null, busy: null, prefs: initialPrefs, lang: applyLang(initialPrefs.lang),
 };
 const listeners = new Set<() => void>();
@@ -96,7 +109,7 @@ export function useApp<T>(sel: (s: AppState) => T): T {
 }
 
 export function setPrefs(p: Partial<Prefs>): void {
-  const prefs = { ...state.prefs, ...p };
+  const prefs = { ...state.prefs, ...p, ...(p.lastDevice !== undefined ? { lastDevice: safeLastDevice(p.lastDevice) } : {}) };
   savePrefs(prefs);
   setState({ prefs });
 }
@@ -130,9 +143,9 @@ export function confirmDialog(o: { title: string; message: string; ok?: string; 
     setState({ dialog: { kind: 'confirm', title: o.title, message: o.message, ok: o.ok ?? t('Confirmer'), danger: !!o.danger, resolve } });
   });
 }
-export function promptDialog(o: { title: string; message?: string; label: string; value?: string; maxLength?: number; inputMode?: 'text' | 'numeric'; ok?: string }): Promise<string | null> {
+export function promptDialog(o: { title: string; message?: string; label: string; value?: string; maxLength?: number; inputMode?: 'text' | 'numeric'; secret?: boolean; ok?: string }): Promise<string | null> {
   return new Promise((resolve) => {
-    setState({ dialog: { kind: 'prompt', title: o.title, message: o.message, label: o.label, value: o.value ?? '', maxLength: o.maxLength, inputMode: o.inputMode, ok: o.ok ?? t('Valider'), resolve } });
+    setState({ dialog: { kind: 'prompt', title: o.title, message: o.message, label: o.label, value: o.value ?? '', maxLength: o.maxLength, inputMode: o.inputMode, secret: o.secret === true, ok: o.ok ?? t('Valider'), resolve } });
   });
 }
 export function closeDialog(): void { setState({ dialog: null }); }
@@ -172,7 +185,7 @@ const localized = (list: DeviceInfo[]): DeviceInfo[] => list.map((d) => ({ ...d,
 function attach(b: Backend, mode: 'bridge' | 'local'): void {
   const seen = new Map<string, string>();
   b.on('status', (st) => {
-    setState({ status: st, role: b.role, pinRequired: b.pinRequired, sandbox: b.sandbox });
+    setState({ status: st, role: b.role, pinRequired: b.pinRequired, readOnly: b.readOnly, sandbox: b.sandbox });
     logLine(mode === 'bridge' ? t('Pont : {0}', stateLabel(st)) : t('Navigateur : {0}', stateLabel(st)), st === 'offline' ? 'warn' : 'info');
   });
   b.on('devices', (list) => {
@@ -194,7 +207,7 @@ function attach(b: Backend, mode: 'bridge' | 'local'): void {
     const text = t('Changé ailleurs sur {0} : {1}', d?.label ?? e.key, externalText(e.change));
     if (e.key === getState().current) toast(text, 'warn', 6000); else logLine(text, 'warn');
   });
-  setState({ backend: b, mode, status: b.status, role: b.role, devices: localized(b.devices), pinRequired: b.pinRequired, sandbox: b.sandbox });
+  setState({ backend: b, mode, status: b.status, role: b.role, devices: localized(b.devices), pinRequired: b.pinRequired, readOnly: b.readOnly, sandbox: b.sandbox });
 }
 
 export async function startApp(): Promise<void> {
@@ -203,11 +216,11 @@ export async function startApp(): Promise<void> {
   setState({ served });
   const url = served ? defaultBridgeUrl() : p.bridgeUrl;
   if (url) {
-    const b = new BridgeBackend(url, { pin: p.pin, name: p.clientName || navigator.platform || t('navigateur') });
+    const b = new BridgeBackend(url, { name: p.clientName || navigator.platform || t('navigateur') });
     attach(b, 'bridge');
     try {
       await b.start();
-      setState({ role: b.role, pinRequired: b.pinRequired, sandbox: b.sandbox, status: b.status, devices: localized(b.devices) });
+      setState({ role: b.role, pinRequired: b.pinRequired, readOnly: b.readOnly, sandbox: b.sandbox, status: b.status, devices: localized(b.devices) });
       const list = b.devices;
       if (list.length && !getState().current) {
         const pick = list.find((d) => d.key === p.lastDevice) ?? list.find((d) => d.state === 'online') ?? list[0];
@@ -233,7 +246,7 @@ export async function connectBridge(address: string): Promise<void> {
   const s = getState();
   s.mirror?.stop();
   s.backend?.close();
-  setState({ backend: null, mirror: null, current: null, devices: [], sandbox: false, status: 'starting' });
+  setState({ backend: null, mirror: null, current: null, devices: [], readOnly: false, sandbox: false, status: 'starting' });
   await startApp();
 }
 /** "192.168.1.20", "pc.local:8081", "https://x" or "ws://x/ws" -> WebSocket address of the bridge */
@@ -269,7 +282,6 @@ export async function login(pin: string): Promise<boolean> {
   if (!b) return false;
   try {
     const role = await b.login(pin);
-    setPrefs({ pin });
     setState({ role });
     toast(role === 'admin' ? t('Accès administrateur') : role === 'operator' ? t('Accès opérateur') : t('Accès en lecture'), 'ok');
     return true;
@@ -306,11 +318,15 @@ export function useFrames(): DeviceMirror['frames'] {
 /** Can the user change settings (role and lock)? */
 export function useCanEdit(): boolean {
   const role = useApp((s) => s.role);
+  const readOnly = useApp((s) => s.readOnly);
   const { snap } = useDevice();
-  return role === 'admin' && snap?.status !== 'locked' && !!snap?.config;
+  const writable = snap?.model ? MODELS[snap.model].control === 'read-write' : false;
+  return !readOnly && role === 'admin' && snap?.status !== 'locked' && !!snap?.config && writable;
 }
 export function useCanOperate(): boolean {
   const role = useApp((s) => s.role);
+  const readOnly = useApp((s) => s.readOnly);
   const { snap } = useDevice();
-  return (role === 'admin' || role === 'operator') && snap?.status !== 'locked' && !!snap?.config;
+  const writable = snap?.model ? MODELS[snap.model].control === 'read-write' : false;
+  return !readOnly && (role === 'admin' || role === 'operator') && snap?.status !== 'locked' && !!snap?.config && writable;
 }

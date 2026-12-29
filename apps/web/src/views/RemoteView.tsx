@@ -14,6 +14,7 @@ import { Icon, type IconName } from '../ui/icons.tsx';
 import { LevelPause } from '../ui/LevelPause.tsx';
 import { chan, colorOf, labelOf } from '../ui/channels.tsx';
 import { fmtSigned, P, presetLabel, stateLabel } from '../ui/format.ts';
+import { remoteAccessUi } from '../ui/access.ts';
 import { t, tm } from '../i18n.tsx';
 import '../ui/proxy.css';
 
@@ -26,16 +27,18 @@ export function RemoteView(): React.JSX.Element {
   const current = useApp((s) => s.current);
   const role = useApp((s) => s.role);
   const pinRequired = useApp((s) => s.pinRequired);
+  const bridgeReadOnly = useApp((s) => s.readOnly);
   // #/telecommande/<device>: a phone can stay on one device
   useEffect(() => {
     if (route.arg && route.arg !== current && devices.some((d) => d.key === route.arg)) selectDevice(route.arg);
   }, [route.arg, current, devices]);
   const { mirror, snap, config } = useDevice();
-  const operate = role !== 'viewer';
+  const operate = !bridgeReadOnly && role !== 'viewer' && !mirror?.readOnly;
+  const access = remoteAccessUi(bridgeReadOnly, operate, pinRequired);
   const link = mirror?.info?.state;
 
   const changeRole = async (): Promise<void> => {
-    const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'numeric', ok: t('Valider') });
+    const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'text', maxLength: 128, secret: true, ok: t('Valider') });
     if (pin) await login(pin);
   };
 
@@ -61,7 +64,7 @@ export function RemoteView(): React.JSX.Element {
           {mirror?.info && link !== 'online' && <Badge tone="warn">{stateLabel(mirror.info.state)}</Badge>}
         </div>
         <div className="row">
-          {(!operate || pinRequired) && (
+          {access.showRoleButton && (
             <Button small kind="ghost" icon="user" title={t('Changer d’accès (code PIN)')} onClick={changeRole}>
               {role === 'viewer' ? t('Entrer un code') : role === 'operator' ? t('Opérateur') : t('Administrateur')}
             </Button>
@@ -80,7 +83,8 @@ export function RemoteView(): React.JSX.Element {
         )}
       </header>
 
-      {!operate && !wait && <p className="rc-banner small">{t('Lecture seule : entrez le code opérateur pour régler les volumes, les mutes et les presets.')}</p>}
+      {access.message === 'immutable' && !wait && <p className="rc-banner small">{t('Ce pont est en lecture seule : aucun code ne peut autoriser une modification.')}</p>}
+      {access.message === 'pin' && !wait && <p className="rc-banner small">{t('Lecture seule : entrez le code opérateur pour régler les volumes, les mutes et les presets.')}</p>}
 
       {wait || !mirror || !config || !snap ? (
         <main className="rc-wait" aria-live="polite">

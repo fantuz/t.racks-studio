@@ -8,7 +8,9 @@ set -e
 cd /app
 case "${1:-bridge}" in
   bridge) [ "$#" -gt 0 ] && shift; exec node apps/bridge/src/main.ts "$@" ;;
-  demo) shift; exec node deploy/demo/demo.ts "$@" ;;
+  # The only wildcard listener is the isolated public demo. Sandbox source checks keep it away
+  # from physical LAN, USB and serial devices; ordinary bridge mode remains loopback by default.
+  demo) shift; exec node deploy/demo/demo.ts --host 0.0.0.0 "$@" ;;
   -*) exec node apps/bridge/src/main.ts "$@" ;;
   *) exec "$@" ;;
 esac

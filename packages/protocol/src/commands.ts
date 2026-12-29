@@ -1,6 +1,6 @@
-// Command set of the t.racks DSP 206 / 408 firmware v1.04 (identical for both models, only the
-// channel count differs). Every opcode and payload below was exercised against the real firmware
-// in the emulator; replies noted are what the firmware answers.
+// Command set of the t.racks DSP 204 / 206 / 408 firmware family. The 206/408 write commands were
+// exercised against firmware v1.04 in the emulator; the DSP204 integration intentionally permits
+// only the separately measured read subset (see session.ts and docs/dsp204.md).
 
 import { asciiBytes } from './codecs.ts';
 import { EEPROM_READ_LIMIT } from './eeprom.ts';

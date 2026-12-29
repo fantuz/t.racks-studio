@@ -102,7 +102,7 @@ function DeviceOverview({ mirror, isCurrent }: { mirror: DeviceMirror; isCurrent
   const role = useApp((s) => s.role);
   const { info, snap, config } = mirror;
   const locked = snap?.status === 'locked';
-  const canOperate = (role === 'admin' || role === 'operator') && !locked && !!config;
+  const canOperate = (role === 'admin' || role === 'operator') && !locked && !!config && !mirror.readOnly;
   const m = config ? MODELS[config.model] : null;
   const outs = m ? Array.from({ length: m.outputs }, (_, j) => m.inputs + j) : [];
   const allOutMuted = !!config && outs.every((ch) => chan(config, ch).mute);

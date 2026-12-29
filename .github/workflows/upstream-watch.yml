@@ -1,0 +1,105 @@
+name: Upstream watch
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare with upstream
+        id: drift
+        shell: bash
+        run: |
+          git remote add upstream https://github.com/clabeuhtegrite/t.racks-studio.git
+          git fetch --no-tags upstream main
+          echo "upstream_sha=$(git rev-parse upstream/main)" >> "$GITHUB_OUTPUT"
+          echo "fork_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "merge_base=$(git merge-base HEAD upstream/main)" >> "$GITHUB_OUTPUT"
+          echo "ahead=$(git rev-list --count upstream/main..HEAD)" >> "$GITHUB_OUTPUT"
+          echo "behind=$(git rev-list --count HEAD..upstream/main)" >> "$GITHUB_OUTPUT"
+
+      - name: Report and maintain drift issue
+        uses: actions/github-script@v7
+        env:
+          UPSTREAM_SHA: ${{ steps.drift.outputs.upstream_sha }}
+          FORK_SHA: ${{ steps.drift.outputs.fork_sha }}
+          MERGE_BASE: ${{ steps.drift.outputs.merge_base }}
+          AHEAD: ${{ steps.drift.outputs.ahead }}
+          BEHIND: ${{ steps.drift.outputs.behind }}
+        with:
+          script: |
+            const title = "Upstream drift detected";
+            const upstream = "clabeuhtegrite/t.racks-studio";
+            const ahead = Number(process.env.AHEAD);
+            const behind = Number(process.env.BEHIND);
+            const body = [
+              `The fork is **${ahead} ahead / ${behind} behind** \`${upstream}:main\`.`,
+              "",
+              `- Fork: \`${process.env.FORK_SHA}\``,
+              `- Upstream: \`${process.env.UPSTREAM_SHA}\``,
+              `- Merge base: \`${process.env.MERGE_BASE}\``,
+              `- Compare: https://github.com/${context.repo.owner}/${context.repo.repo}/compare/${context.repo.owner}:main...clabeuhtegrite:main`,
+              "",
+              "Review and test upstream changes; this workflow never merges automatically.",
+            ].join("\n");
+            await core.summary
+              .addHeading("Upstream comparison")
+              .addTable([
+                [{data: "Fork", header: true}, process.env.FORK_SHA],
+                [{data: "Upstream", header: true}, process.env.UPSTREAM_SHA],
+                [{data: "Merge base", header: true}, process.env.MERGE_BASE],
+                [{data: "Ahead", header: true}, String(ahead)],
+                [{data: "Behind", header: true}, String(behind)],
+              ])
+              .write();
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "all",
+              per_page: 100,
+            });
+            const tracker = issues.find((issue) => !issue.pull_request && issue.title === title);
+            if (behind > 0) {
+              if (tracker) {
+                if (tracker.state !== "open" || tracker.body !== body) {
+                  await github.rest.issues.update({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: tracker.number,
+                    state: "open",
+                    body,
+                  });
+                }
+              } else {
+                await github.rest.issues.create({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  title,
+                  body,
+                });
+              }
+            } else if (tracker?.state === "open") {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: tracker.number,
+                state: "closed",
+                body: `${body}\n\nUpstream is no longer ahead of the fork.`,
+              });
+            }

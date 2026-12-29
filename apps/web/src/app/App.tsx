@@ -22,6 +22,7 @@ import { LevelView } from '../views/LevelView.tsx';
 import { DjView } from '../views/DjView.tsx';
 import { ProxyView } from '../views/ProxyView.tsx';
 import { RemoteView } from '../views/RemoteView.tsx';
+import { topAccessUi } from '../ui/access.ts';
 import { ShareButton } from '../ui/QrShare.tsx';
 import { LANGS, t, tm, tx, type Lang } from '../i18n.tsx';
 
@@ -259,6 +260,8 @@ function TopBar(): React.JSX.Element {
   const pinRequired = useApp((s) => s.pinRequired);
   const mode = useApp((s) => s.mode);
   const sandbox = useApp((s) => s.sandbox);
+  const readOnly = useApp((s) => s.readOnly);
+  const access = topAccessUi(readOnly, mirror?.model?.control === 'read-only');
   return (
     <header className="top">
       <a className="brand" href={href('vue')} aria-label={t('t.racks Studio, accueil')}>
@@ -275,9 +278,11 @@ function TopBar(): React.JSX.Element {
       <div className="top-spacer" />
       {mode === 'local' && <Badge tone="muted" title={t('Le navigateur pilote directement le DSP')}>{t('Navigateur')}</Badge>}
       {sandbox && <DemoBadge />}
+      {access.badge === 'bridge' && <Badge tone="warn">{t('Pont en lecture seule')}</Badge>}
+      {access.badge === 'device' && <Badge tone="warn">{t('Lecture seule')}</Badge>}
       {mode === 'bridge' && <ShareButton />}
-      {(role !== 'admin' || pinRequired) && <RoleButton />}
-      {mirror && config && role !== 'viewer' && <HistoryButtons />}
+      {access.allowRoleChange && (role !== 'admin' || pinRequired) && <RoleButton />}
+      {mirror && config && !mirror.readOnly && <HistoryButtons />}
     </header>
   );
 }
@@ -303,7 +308,7 @@ function RoleButton(): React.JSX.Element {
   const label = role === 'admin' ? t('Administrateur') : role === 'operator' ? t('Opérateur') : t('Lecture seule');
   return (
     <Button small icon="user" kind="ghost" title={t('Changer d’accès (code PIN)')} onClick={async () => {
-      const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'numeric', ok: t('Valider') });
+      const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'text', maxLength: 128, secret: true, ok: t('Valider') });
       if (pin) await login(pin);
     }}>{label}</Button>
   );
@@ -417,7 +422,7 @@ function DialogHost(): React.JSX.Element | null {
       {d.message && <p className="muted pre">{d.message}</p>}
       <label className="field">
         <span className="field-label">{d.label}</span>
-        <TextInput value={text} onChange={setText} maxLength={d.maxLength} inputMode={d.inputMode} autoFocus onEnter={() => done(text)} label={d.label} />
+        <TextInput value={text} onChange={setText} maxLength={d.maxLength} inputMode={d.inputMode} type={d.secret ? 'password' : 'text'} autoFocus onEnter={() => done(text)} label={d.label} />
         {d.maxLength && <span className="field-hint">{tx('{0} / {1} caractères', text.length, d.maxLength)}</span>}
       </label>
     </Modal>

@@ -5,6 +5,7 @@
 // also connected again when the bridge starts, if it was connected when the bridge stopped.
 
 import { EventEmitter } from 'node:events';
+import { randomBytes } from 'node:crypto';
 import {
   describeSource, DeviceProxy, DeviceSession, DSP_TCP_PORT, sourceKey,
   type DeviceInfo, type NativeUnitFile, type ProxyHost, type ProxyReference, type SessionSnapshot, type SourceSpec, type Transport, type VirtualDsp,
@@ -18,6 +19,8 @@ export const specKey = sourceKey;
 /** What the bridge remembers of a device (bridge.json). */
 export interface SavedDevice {
   spec: SourceSpec;
+  /** stable opaque browser identity; transport-derived sourceKey never leaves the bridge */
+  publicId?: string;
   label?: string;
   /** proxy mode on */
   proxy?: boolean;
@@ -26,6 +29,11 @@ export interface SavedDevice {
   /** the state found, in the library */
   reference?: ProxyReference | null;
 }
+
+export const isPublicDeviceId = (value: unknown): value is string => (
+  typeof value === 'string' && /^device_[A-Za-z0-9_-]{22}$/.test(value)
+);
+const newPublicDeviceId = (): string => `device_${randomBytes(16).toString('base64url')}`;
 
 /** Where the proxy mode keeps its references (the shared library). */
 export interface ReferenceStore {
@@ -45,6 +53,7 @@ async function open(spec: SourceSpec): Promise<{ transport: Transport; sim?: Vir
 
 export class Device extends EventEmitter {
   readonly key: string;
+  readonly publicId: string;
   label: string;
   readonly spec: SourceSpec;
   session: DeviceSession | null = null;
@@ -59,10 +68,17 @@ export class Device extends EventEmitter {
   private opening = false;
   private retryMs = 2000;
 
-  constructor(spec: SourceSpec, label?: string, host?: ProxyHost, saved: Pick<SavedDevice, 'proxy' | 'reference' | 'wanted'> = {}) {
+  constructor(
+    spec: SourceSpec,
+    label: string | undefined,
+    publicId: string,
+    host?: ProxyHost,
+    saved: Pick<SavedDevice, 'proxy' | 'reference' | 'wanted'> = {},
+  ) {
     super();
     this.spec = spec;
     this.key = specKey(spec);
+    this.publicId = publicId;
     this.label = label ?? describe(spec);
     this.wanted = !!saved.wanted;
     const none = (): never => { throw new Error('pas de bibliothèque'); };
@@ -83,7 +99,7 @@ export class Device extends EventEmitter {
   }
 
   saved(): SavedDevice {
-    const out: SavedDevice = { spec: this.spec, label: this.label };
+    const out: SavedDevice = { spec: this.spec, publicId: this.publicId, label: this.label };
     if (this.proxy.on) out.proxy = true;
     if (this.proxy.on && this.wanted) out.wanted = true;
     if (this.proxy.reference) out.reference = this.proxy.reference;
@@ -178,11 +194,16 @@ export class Hub extends EventEmitter {
   }
 
   /** Adds a device (or returns the known one with that key), connecting it unless `connect` is false. */
-  add(spec: SourceSpec, label?: string, connect = true, saved: Pick<SavedDevice, 'proxy' | 'reference' | 'wanted'> = {}): Device {
+  add(spec: SourceSpec, label?: string, connect = true, saved: Pick<SavedDevice, 'publicId' | 'proxy' | 'reference' | 'wanted'> = {}): Device {
     const key = specKey(spec);
     const existing = this.devices.get(key);
     if (existing) { if (connect) this.connect(key); return existing; }
-    const d = new Device(spec, label, this.hostFor(), saved);
+    const used = new Set([...this.devices.values()].map((d) => d.publicId));
+    let publicId = saved.publicId;
+    if (!isPublicDeviceId(publicId) || used.has(publicId)) {
+      do { publicId = newPublicDeviceId(); } while (used.has(publicId));
+    }
+    const d = new Device(spec, label, publicId, this.hostFor(), saved);
     this.devices.set(key, d);
     d.on('info', () => this.emit('devices', this.list()));
     for (const ev of ['snapshot', 'action', 'meters', 'frame', 'proxy', 'external'] as const) d.on(ev, (v) => this.emit(ev, d.key, v));

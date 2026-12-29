@@ -62,13 +62,14 @@ describe('automatic gain in the bridge', () => {
   let levelers: Levelers;
   let server: Awaited<ReturnType<typeof startServer>>;
   let url: string;
+  let publicKey: string;
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'dsp-leveler-'));
     const library = new Library(join(dir, 'lib'));
     await library.init();
     hub = new Hub();
-    hub.add({ kind: 'demo', model: 'dsp206' });
+    publicKey = hub.add({ kind: 'demo', model: 'dsp206' }).publicId;
     levelers = new Levelers(hub, join(dir, 'leveler.json'));
     await levelers.init();
     server = await startServer({ port: 0, host: '127.0.0.1', webDir: null, library, hub, levelers, pins: { admin: '1111', operator: '2222' }, log: () => {} });
@@ -101,36 +102,36 @@ describe('automatic gain in the bridge', () => {
     expect((await admin.req({ t: 'hello', pin: '1111' })).ok).toBe(true);
     expect((await operator.req({ t: 'hello', pin: '2222' })).ok).toBe(true);
     expect((await viewer.req({ t: 'hello' })).ok).toBe(true);
-    const sub = await viewer.req({ t: 'subscribe', key: KEY });
+    const sub = await viewer.req({ t: 'subscribe', key: publicKey });
     expect((sub.value as { leveler: LevelerState }).leveler.settings.enabled).toBe(false);
-    await operator.req({ t: 'subscribe', key: KEY });
+    await operator.req({ t: 'subscribe', key: publicKey });
 
     // settings: admin only
-    expect((await operator.req({ t: 'leveler', key: KEY, op: 'set', value: { target: -12 } })).error).toBe('action réservée à l’administrateur');
-    const set = await admin.req({ t: 'leveler', key: KEY, op: 'set', value: { target: -12, tolerance: 3, speed: 'slow' } });
+    expect((await operator.req({ t: 'leveler', key: publicKey, op: 'set', value: { target: -12 } })).error).toBe('action réservée à l’administrateur');
+    const set = await admin.req({ t: 'leveler', key: publicKey, op: 'set', value: { target: -12, tolerance: 3, speed: 'slow' } });
     expect(set.ok).toBe(true);
     expect((set.value as LevelerState).settings).toMatchObject({ target: -12, tolerance: 3, speed: 'slow' });
-    expect((await admin.req({ t: 'leveler', key: KEY, op: 'set', value: { speed: 'turbo' } })).error).toBe('vitesse invalide');
+    expect((await admin.req({ t: 'leveler', key: publicKey, op: 'set', value: { speed: 'turbo' } })).error).toBe('vitesse invalide');
 
     // on / off: operator too, not a viewer
-    expect((await viewer.req({ t: 'leveler', key: KEY, op: 'enable', value: true })).error).toBe('action non autorisée pour ce rôle');
-    expect((await operator.req({ t: 'leveler', key: KEY, op: 'enable', value: true })).ok).toBe(true);
+    expect((await viewer.req({ t: 'leveler', key: publicKey, op: 'enable', value: true })).error).toBe('action non autorisée pour ce rôle');
+    expect((await operator.req({ t: 'leveler', key: publicKey, op: 'enable', value: true })).ok).toBe(true);
     const seen = await viewer.wait((m) => m.t === 'leveler' && (m.state as LevelerState).settings.enabled === true);
-    expect(seen.key).toBe(KEY);
-    expect((await viewer.req({ t: 'leveler', key: KEY, op: 'state' })).ok).toBe(true);
-    expect(Array.isArray((await viewer.req({ t: 'leveler', key: KEY, op: 'history' })).value)).toBe(true);
+    expect(seen.key).toBe(publicKey);
+    expect((await viewer.req({ t: 'leveler', key: publicKey, op: 'state' })).ok).toBe(true);
+    expect(Array.isArray((await viewer.req({ t: 'leveler', key: publicKey, op: 'history' })).value)).toBe(true);
     // only the points after a time, for a screen that already has the others
-    expect((await viewer.req({ t: 'leveler', key: KEY, op: 'history', value: Date.now() + 1000 })).value).toEqual([]);
+    expect((await viewer.req({ t: 'leveler', key: publicKey, op: 'history', value: Date.now() + 1000 })).value).toEqual([]);
 
     // pause for the DJ: operator too, not a viewer
-    expect((await viewer.req({ t: 'leveler', key: KEY, op: 'pause', value: 5 })).error).toBe('action non autorisée pour ce rôle');
-    const paused = await operator.req({ t: 'leveler', key: KEY, op: 'pause', value: 5 });
+    expect((await viewer.req({ t: 'leveler', key: publicKey, op: 'pause', value: 5 })).error).toBe('action non autorisée pour ce rôle');
+    const paused = await operator.req({ t: 'leveler', key: publicKey, op: 'pause', value: 5 });
     expect((paused.value as LevelerState).pause).toBeGreaterThan(290);
-    expect((await operator.req({ t: 'leveler', key: KEY, op: 'pause', value: 90 })).error).toBe('durée de pause invalide');
-    expect(((await operator.req({ t: 'leveler', key: KEY, op: 'pause', value: 0 })).value as LevelerState).pause).toBe(0);
-    expect((await viewer.req({ t: 'leveler', key: KEY, op: 'check' })).error).toBe('action réservée à l’administrateur');
+    expect((await operator.req({ t: 'leveler', key: publicKey, op: 'pause', value: 90 })).error).toBe('durée de pause invalide');
+    expect(((await operator.req({ t: 'leveler', key: publicKey, op: 'pause', value: 0 })).value as LevelerState).pause).toBe(0);
+    expect((await viewer.req({ t: 'leveler', key: publicKey, op: 'check' })).error).toBe('action réservée à l’administrateur');
     expect((await viewer.req({ t: 'leveler', key: 'nope', op: 'state' })).error).toBe('appareil inconnu');
-    expect((await operator.req({ t: 'leveler', key: KEY, op: 'enable', value: false })).ok).toBe(true);
+    expect((await operator.req({ t: 'leveler', key: publicKey, op: 'enable', value: false })).ok).toBe(true);
     for (const c of [admin, operator, viewer]) c.close();
   });
 

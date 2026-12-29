@@ -139,8 +139,8 @@ export function LevelView(): React.JSX.Element {
 function LevelCards({ mirror, config, st }: { mirror: DeviceMirror; config: DeviceConfig; st: LevelerState }): React.JSX.Element {
   const role = useApp((s) => s.role);
   const [settings, change] = useSettings(mirror, st);
-  const admin = role === 'admin';
-  const operate = role !== 'viewer';
+  const admin = role === 'admin' && !mirror.readOnly;
+  const operate = role !== 'viewer' && !mirror.readOnly;
   return (
     // on a computer: what happens now across the top, then the settings, the advanced ones and the night
     <div className="cards lv-cards">

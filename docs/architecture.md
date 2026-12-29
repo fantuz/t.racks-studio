@@ -18,7 +18,7 @@ virtuel appliquent toujours les modifications de la même façon que le firmware
         └───────┬───────────┬────────────┘                    │
           TCP 9761    USB HID    RS-232 / RS-485         USB / série
                 │           │           │                     │
-          module Ethernet   └─── DSP 206 / 408 ───────────────┘
+          module Ethernet   └─── DSP 204 / 206 / 408 ─────────┘
           du DSP, ou l’émulateur du firmware
 ```
 
@@ -39,8 +39,8 @@ virtuel appliquent toujours les modifications de la même façon que le firmware
 | `commands.ts` | les commandes du firmware et leur contenu, décodage des réponses (textes, verrouillage) |
 | `meters.ts` | vumètres lus comme le logiciel Windows : niveaux, zones de couleur, compresseur et limiteur en action |
 | `codecs.ts` | valeurs brutes ↔ unités (dB, Hz, Q, ms…), mêmes formats d’affichage que le logiciel Windows |
-| `models.ts` | DSP 206 et 408 : nombre de canaux, taille et plan de la mémoire de configuration |
-| `config.ts` | configuration complète ↔ image binaire de 928 / 1448 octets, aller-retour à l’octet près |
+| `models.ts` | DSP 204, 206 et 408 : nombre de canaux, taille et plan de la mémoire de configuration ; le 204 reste protégé en lecture seule |
+| `config.ts` | configuration complète ↔ image binaire de 724 / 928 / 1448 octets, aller-retour à l’octet près ; les champs du 204 restent à qualifier avant toute écriture |
 | `state.ts` | les « actions » d’édition, les commandes qu’elles envoient et leur effet sur la configuration (liaisons, copie) |
 | `links.ts` | groupes de canaux liés, calculés comme le firmware |
 | `session.ts` | `DeviceSession` : connexion, file d’attente des commandes, lecture complète (presets compris, sans changer le son), presets, sauvegarde et restauration, verrouillage, PTS, réseau, vumètres, suivi des changements faits ailleurs |
@@ -142,7 +142,7 @@ Le pont reconnecte au démarrage les appareils en mode proxy qui étaient connec
 
 | Fichier | Rôle |
 | --- | --- |
-| `main.ts` | ligne de commande, appareils mémorisés (`<data>/bridge.json`, avec leur mode proxy et leur état trouvé), reconnexion au démarrage des appareils en mode proxy |
+| `main.ts` | ligne de commande, appareils mémorisés (`<data>/bridge.json`, avec identifiant public aléatoire stable, mode proxy et état trouvé), reconnexion au démarrage des appareils en mode proxy |
 | `net.ts` | adresses de l’ordinateur sur le réseau local, affichées au démarrage et mises dans le QR code |
 | `transports.ts` | TCP, USB HID (`node-hid`, optionnel), série (`serialport`, optionnel), DSP virtuel |
 | `hub.ts` | une session par appareil, reconnexion automatique (2 s, puis jusqu’à 30 s entre deux essais) |
@@ -157,12 +157,47 @@ voit la même chose, sans relire l’appareil.
 
 Sécurité :
 
-- sans code, tout le monde est administrateur ; avec `--pin` et `--operator-pin`, un écran sans code
-  est en lecture seule, un opérateur ne peut que régler les volumes, les mutes et rappeler un
-  preset ;
-- cinq codes faux depuis une même adresse bloquent cette adresse une minute ;
-- le WebSocket n’accepte que les pages servies par le pont lui-même (ou les origines données avec
-  `--allow-origin`), pour qu’un autre site ouvert dans le navigateur ne puisse pas piloter le DSP ;
+- le pont écoute seulement sur `127.0.0.1` par défaut ; une adresse réseau précise exige TLS et
+  deux codes forts et distincts, et les adresses génériques sont refusées ;
+- avec `--pin` et `--operator-pin`, un écran sans code est en lecture seule, un opérateur ne peut
+  que régler les volumes, les mutes et rappeler un preset ;
+- en écoute réseau, les deux codes doivent venir de l’environnement et non de la ligne de commande ;
+  le pont ne conserve que des dérivations scrypt salées à chaque démarrage et compare les empreintes
+  en temps constant ; le navigateur garde le code uniquement en mémoire vive ;
+- les essais de code d’une même adresse sont sérialisés, y compris entre connexions ; cinq codes faux
+  la bloquent une minute, tandis qu’un accès lecteur sans code ne lance aucun calcul scrypt ;
+- le WebSocket n’accepte que l’origine exacte du pont ou celles données explicitement avec
+  `--allow-origin` ; l’en-tête Host doit aussi désigner exactement l’écoute configurée, et les
+  jokers sont refusés ;
+- les connexions et tentatives d’ouverture sont bornées globalement et par adresse ; chaque écran
+  a des plafonds de messages et d’octets en attente. Sa fermeture annule les sondages en cours et
+  ferme leur transport ; sous pression, seuls les vumètres, instantanés et trames de diagnostic sont
+  regroupés, tandis qu’une réponse RPC qui ne peut plus être livrée ferme explicitement la connexion ;
+  le débit d’ouverture emploie un compteur fixe par adresse et un cache LRU strictement borné, donc
+  ni les refus répétés ni un flot de nouvelles adresses ne font croître la mémoire conservée ;
+- la démo publique en conteneur est la seule exception d’écoute générique : Host et Origin doivent
+  y être identiques, et le bac à sable masque puis refuse tout ancien appareil LAN physique, USB ou
+  série ; seuls les émulateurs sur l’adresse de bouclage et les DSP synthétiques restent accessibles ;
+  chaque processus pont reçoit en outre une capacité aléatoire de 256 bits, consommable une seule
+  fois avec un marqueur privé lié à son dossier de données recréé, revendiqué atomiquement puis
+  supprimé avant d’accorder la capacité ; `--sandbox` seul ne l’accorde pas ;
+- l’état HTTP public est expurgé ; les trames brutes, chemins de ports et données de bibliothèque
+  sont réservés à l’administrateur ;
+- les instantanés d’un lecteur ou opérateur ne contiennent que l’identifiant et l’adresse IP du
+  système, jamais sa mémoire brute ni les champs susceptibles de contenir des mots de passe ;
+- chaque appareil a un identifiant public aléatoire stable ; la clé dérivée du transport reste dans
+  le serveur et les chemins USB/série, libellés qui les reprennent et erreurs brutes sont expurgés
+  pour les lecteurs et opérateurs ; les anciennes préférences navigateur qui contiennent une clé de
+  transport sont supprimées ; les appareils WebHID/Web Serial locaux utilisent les mêmes identifiants
+  opaques et stables ;
+- une requête anonyme ne remet pas à zéro le compteur de codes erronés ; seul un code opérateur ou
+  administrateur valide, ou l’expiration explicite du verrouillage, le fait ;
+- `--read-only` interdit toute modification, même à l’administrateur, et les modèles déclarés en
+  lecture seule refusent toujours les commandes d’écriture ; le gain automatique, le relais proxy
+  et l’enregistrement de l’état du pont sont suspendus pendant cette exécution, sans création,
+  migration ni vidage de fichiers ; l’interface affiche ce mode global, masque chaque chemin
+  d’écriture et ne propose pas un code opérateur comme issue ; la lecture de tous
+  les presets et le téléchargement complet sont aussi refusés car ils rappellent des presets ;
 - chaque argument reçu est vérifié (`rpc.ts`) avant d’atteindre la session.
 
 ## L’interface (`apps/web`)

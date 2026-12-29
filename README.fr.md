@@ -26,6 +26,11 @@ sous Windows. Il fonctionne dans le navigateur de n’importe quel écran du ré
 anglais ou allemand, et garde chaque menu, dialogue et réglage du logiciel Windows
 ([où trouver chacun](docs/parite-logiciel-windows.md)).
 
+Le **DSP 204** peut aussi être rendu accessible sur le réseau par le pont lorsqu’il est branché en
+USB. Cette première intégration est volontairement [en lecture seule](docs/dsp204.md) : identité,
+presets, configuration active et vumètres sont visibles, mais aucun réglage système ou audio n’est
+encore envoyé.
+
 > [!NOTE]
 > t.racks Studio est un projet indépendant, ni développé ni soutenu par Thomann. Chaque commande a
 > été vérifiée sur le firmware des appareils, qui tourne dans un émulateur, mais pas encore sur un

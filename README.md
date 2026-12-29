@@ -26,6 +26,10 @@ It runs in the browser of any screen on the network, in English, French or Germa
 menu, dialog and setting of the Windows editor ([where to find each one](docs/parite-logiciel-windows.md),
 in French).
 
+The **DSP 204** can also be exposed on the network through the bridge while connected by USB. This
+first integration is intentionally [read-only](docs/dsp204.md): identification, presets, live
+configuration and meters are visible, but no setting or system command is sent yet.
+
 > [!NOTE]
 > t.racks Studio is an independent project, not made or endorsed by Thomann. Every command has been
 > checked against the devices’ own firmware, running in an emulator, but not on a real unit yet. If
@@ -105,9 +109,19 @@ npm run build
 npm start
 ```
 
-`npm start` runs the **bridge**, a small program that talks to the DSPs and serves the interface to
-every screen of the network. Open the address it shows: http://localhost:8080 on this computer, or
-the `http://192.168…:8080` one on a phone or a tablet of the same network.
+`npm start` runs the **bridge**, a small program that talks to the DSPs and serves the interface on
+**http://127.0.0.1:8080 only**. The safe default is local and does not open a LAN listener.
+
+LAN access is an explicit deployment mode. Choose one exact interface address; wildcard binds are
+rejected. The sole exception is the isolated public Docker demo, which binds inside its container
+but can reach only loopback firmware emulators and synthetic demo devices. The bridge then requires
+a trusted certificate/key pair plus distinct administrator and operator secrets of at least 12
+printable characters. Until certificate onboarding is automated,
+keep the bridge on loopback unless you administer the TLS and client trust yourself.
+
+The bridge prints **bridge not started** and exits without replacing anything when the selected
+port is already occupied. Close the other listener or choose a different `--port`; refreshing the
+browser cannot start a bridge that failed this preflight.
 
 Then add your DSPs once, on the **Connection** screen. t.racks Studio remembers them: you connect to
 them and disconnect from them on that screen.
@@ -130,11 +144,18 @@ or a tablet.
 
 | Option | |
 |---|---|
-| `--pin code` | administrator code; without one, anyone on the network can change everything |
-| `--operator-pin code` | operator code: volumes, mutes and preset recall only |
+| `--host address` | exact listening address; `127.0.0.1` by default; wildcard addresses are rejected outside the public sandbox demo |
+| `--pin code` | administrator code for loopback use; command-line credentials are rejected in LAN mode |
+| `--operator-pin code` | distinct operator code for loopback use |
 | `--port n` | HTTP port, 8080 by default |
 | `--data folder` | remembered devices and library, `~/.dsp-studio` by default |
 | `--cert file --key file` | HTTPS, for the installable app, and for USB or serial in the browser of another computer |
+| `--allow-origin url` | one exact extra HTTPS origin; wildcards are rejected |
+| `--read-only` | blocks device, bridge-state and library changes even for an administrator |
+
+For LAN mode, inject `DSP_STUDIO_PIN` and `DSP_STUDIO_OPERATOR_PIN` through the service manager or
+another protected environment source. Do not put either secret in command-line arguments. Both must
+be distinct printable values of 12–128 characters.
 
 ### Linux and USB
 
@@ -180,10 +201,41 @@ The [demo guide](docs/demo.md) covers Docker Compose, Kubernetes, reverse proxie
 
 ## Security
 
-Without codes, anyone on the network can change every setting: set `--pin` as soon as the network
-is not yours alone. The bridge refuses pages from other sites (origin check), stops accepting codes
-for a minute after several wrong ones, and never sends the commands reserved for the factory
-(firmware update, memory erase) to a DSP.
+Without codes, the bridge starts on loopback only. A LAN listener fails before binding unless it has
+TLS and two strong, distinct roles. WebSocket Origin and Host headers are matched independently
+against the configured endpoints; wildcard and missing browser origins are rejected on LAN. The
+container demo is the only wildcard exception: it requires exact same-origin Host/Origin headers,
+hides stale physical records and refuses their add, probe, connect, remove and control paths. Each
+demo bridge child also needs a fresh one-use 256-bit capability tied to its newly recreated private
+data directory; the marker is atomically claimed and deleted before authority is issued, so two
+starters cannot reuse it. `--sandbox` by itself never relaxes LAN preflight. Public health is redacted. Raw
+frames, port paths and library data require administrator access.
+
+WebSocket admission is limited globally, per source address and by handshake rate. Each client also
+has bounded queued-message and byte budgets. Disconnecting cancels an active device-ID probe and
+closes its transport. Under outbound pressure, only telemetry is coalesced; an RPC result that can
+no longer be delivered terminates the connection so the caller observes failure rather than a
+silently missing reply. Handshake rate state uses one fixed counter per address in a strictly capped
+LRU map, so rejected bursts and fresh-source floods cannot grow retained memory. Probe counts are strict integers from 1 through 250 and have an overall
+deadline on both bridge and browser transports.
+
+The bridge replaces each supplied access code with a separately salted, per-start scrypt derivation
+and verifies attempts with constant-time digest comparison. Attempts are serialized per source
+address, while an anonymous viewer hello performs no password derivation. The browser keeps a successful code only
+in the live page memory; it is never written to local storage, so a refresh may ask for it again.
+Viewer and operator snapshots expose only the system device ID and IP address, never raw system
+memory or password-bearing fields. Browser-visible device identities are persisted random IDs, not
+transport-derived keys; USB/serial paths, path-bearing labels and transport errors stay admin-only,
+and old path-bearing `lastDevice` preferences are erased on load. Browser-local WebHID and Web Serial
+devices use the same persisted opaque identity scheme; their transport keys remain internal.
+
+`--read-only` adds a server-wide guard, and a DSP whose model capability is read-only inherits the
+same device-write guard even without that switch. It also suspends automatic gain, proxy relay and
+bridge-state persistence for that run without creating, migrating or flushing data files; the web
+client shows the bridge-wide immutable state, removes every write control and no longer suggests
+that an operator PIN could unlock it. Whole-unit and all-preset downloads are blocked in read-only
+mode because affected firmware performs them by recalling presets. Automated certificate generation
+and cookie-based LAN sessions remain future hardening work.
 
 ## Tested on the real firmware
 

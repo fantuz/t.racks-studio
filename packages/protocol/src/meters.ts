@@ -1,4 +1,4 @@
-// Meters (reply to 0x40), read the way the official editors (V1.05) read them. Both the firmware
+// Meters (reply to 0x40) for the DSP 204 / 206 / 408 family, read the way the official editors read them. Both the firmware
 // and the editors were checked: the firmware forwards what the audio DSP measures, and the editors'
 // meter code gives the meaning of each byte and the colours of the bars.
 //
@@ -59,6 +59,8 @@ const ZONES: Record<ModelId, { in: MeterZones; out: MeterZones }> = {
   // segment thresholds of the editors, minus their offset (18 dB; 24 dB on the 408 outputs):
   // 206 in  -68 -58 -48 -38 -23 -18 | -13 -6 | -3     206 out -68 -48 -28 -23 | -18 -13 -6 | +3
   // 408 in  -68 -48 -38 -28 -23 -18 | -13 -6 | -3     408 out -74 -44 -34 -29 | -24 -19 -12 | -10
+  // The DSP204 meter groups are proven; colour thresholds still use the closest 2-input editor scale.
+  dsp204: { in: { yellow: -13, red: -3 }, out: { yellow: -18, red: 3 } },
   dsp206: { in: { yellow: -13, red: -3 }, out: { yellow: -18, red: 3 } },
   dsp408: { in: { yellow: -13, red: -3 }, out: { yellow: -24, red: -10 } },
 };

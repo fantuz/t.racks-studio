@@ -165,6 +165,32 @@ const READS: ReadonlySet<number> = new Set([
   CMD.LOGIN, CMD.LOGOUT, CMD.PING, CMD.VERSION, CMD.VERSION_EXT, CMD.ACTIVE_PRESET, CMD.EEPROM_READ, CMD.PRESET_INFO,
   CMD.GET_PRESET_NAME, CMD.READ_PAGE, CMD.READ_PAGE_ALT, CMD.LOCK_STATUS, CMD.METERS,
 ]);
+/** Exact command allow-list for the first, deliberately read-only DSP204 integration. */
+const DSP204_READS: ReadonlySet<number> = new Set([
+  CMD.LOGIN, CMD.LOGOUT, CMD.PING, CMD.VERSION, CMD.ACTIVE_PRESET, CMD.PRESET_INFO,
+  CMD.GET_PRESET_NAME, CMD.READ_PAGE, CMD.LOCK_STATUS, CMD.METERS,
+]);
+const UNIDENTIFIED_READS: ReadonlySet<number> = new Set([CMD.LOGIN, CMD.LOGOUT, CMD.PING, CMD.VERSION]);
+const unidentifiedRequestIsSafe = (c: Command): boolean => c.data.length === 0 && UNIDENTIFIED_READS.has(c.cmd);
+const dsp204ReadIsInBounds = (c: Command): boolean => {
+  switch (c.cmd) {
+    case CMD.LOGIN:
+    case CMD.LOGOUT:
+    case CMD.PING:
+    case CMD.VERSION:
+    case CMD.ACTIVE_PRESET:
+    case CMD.PRESET_INFO:
+    case CMD.LOCK_STATUS:
+    case CMD.METERS:
+      return c.data.length === 0;
+    case CMD.GET_PRESET_NAME:
+      return c.data.length === 1 && Number.isInteger(c.data[0]) && c.data[0] >= 0 && c.data[0] < MODELS.dsp204.userPresets;
+    case CMD.READ_PAGE:
+      return c.data.length === 1 && Number.isInteger(c.data[0]) && c.data[0] >= 0 && c.data[0] < MODELS.dsp204.pages;
+    default:
+      return false;
+  }
+};
 /** the preset names are read again every that many rounds of verify() */
 const VERIFY_NAMES_EVERY = 6;
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -275,6 +301,16 @@ export class DeviceSession extends Emitter<SessionEvents> {
   /** Send a command and wait for its reply. */
   request(c: Command, expect: number[] = [CMD.ACK], o: RequestOptions = {}): Promise<Frame> {
     const { key, low, timeoutMs } = o;
+    const model = this.model;
+    if (!model && !unidentifiedRequestIsSafe(c)) {
+      return Promise.reject(new Error('identification de l’appareil en cours : commande refusée'));
+    }
+    if (model?.id === 'dsp204' && (!DSP204_READS.has(c.cmd) || !dsp204ReadIsInBounds(c))) {
+      return Promise.reject(new Error(`commande 0x${c.cmd.toString(16)} non validée ou hors limites pour le DSP 204 en lecture seule`));
+    }
+    if (model?.control === 'read-only' && !READS.has(c.cmd)) {
+      return Promise.reject(new Error(`${model.name} disponible en lecture seule`));
+    }
     if (!READS.has(c.cmd)) { this.edits++; this.lastEditAt = Date.now(); }
     return new Promise<Frame>((resolve, reject) => {
       if (key) {
@@ -302,7 +338,9 @@ export class DeviceSession extends Emitter<SessionEvents> {
     const model = modelFromVersion(this.snap.version);
     if (!model) throw new Error(`appareil non reconnu : "${this.snap.version}"`);
     this.snap.model = model.id;
-    try { this.snap.versionExt = decodeAscii((await this.request(cmd.versionExt(), [CMD.VERSION_EXT])).data); } catch { /* optional */ }
+    if (model.id !== 'dsp204') {
+      try { this.snap.versionExt = decodeAscii((await this.request(cmd.versionExt(), [CMD.VERSION_EXT])).data); } catch { /* optional */ }
+    }
     await this.refreshLock();
     if (this.snap.lock?.locked) { this.setStatus('locked'); return; }
     if (!this.opts.lazy) await this.sync();
@@ -312,6 +350,9 @@ export class DeviceSession extends Emitter<SessionEvents> {
 
   async refreshLock(): Promise<LockStatus> {
     const f = await this.request(cmd.lockStatus(), [CMD.LOCK_STATUS]);
+    if (this.model?.id === 'dsp204' && f.data.length !== 6) {
+      throw new Error(`état de verrouillage DSP 204 invalide : ${f.data.length} octets au lieu de 6`);
+    }
     this.snap.lock = decodeLockStatus(f.data);
     this.changed();
     return this.snap.lock;
@@ -325,15 +366,23 @@ export class DeviceSession extends Emitter<SessionEvents> {
     let done = 0;
     const prog = (label: string): void => { this.snap.progress = { label, done: ++done, total }; this.changed(); };
     const info = await this.request(cmd.presetInfo(), [CMD.PRESET_INFO]); prog('Presets');
+    if (m.id === 'dsp204' && info.data.length !== m.userPresets) {
+      throw new Error(`occupation des presets DSP 204 invalide : ${info.data.length} octets au lieu de ${m.userPresets}`);
+    }
     this.snap.presets = await this.readNames(info.data, () => prog('Presets'));
     const ap = await this.request(cmd.activePreset(), [CMD.ACTIVE_PRESET]); prog('Preset actif');
+    if (m.id === 'dsp204' && (ap.data.length !== 1 || ap.data[0] > m.userPresets)) {
+      throw new Error('preset actif DSP 204 invalide');
+    }
     this.snap.activePreset = ap.data[0] ?? 0;
     await this.readConfig((d) => prog(`Configuration ${d}/${m.pages}`));
-    try { await this.readSystem(); } catch { /* old firmware */ }
+    if (m.safeEepromRead) {
+      try { await this.readSystem(); } catch { /* old firmware */ }
+    }
     this.snap.progress = null;
     this.setStatus('ready');
     this.changed();
-    if (this.opts.scan) void this.scan();
+    if (this.opts.scan && m.safeEepromRead) void this.scan();
   }
 
   /** The user preset list (names, and which slots hold a preset of the user) for the flags of 0x22. */
@@ -341,6 +390,9 @@ export class DeviceSession extends Emitter<SessionEvents> {
     const presets: PresetSlot[] = [];
     for (let s = 1; s <= this.model!.userPresets; s++) {
       const f = await this.request(cmd.presetName(s), [CMD.GET_PRESET_NAME]);
+      if (this.model!.id === 'dsp204' && (f.data.length !== 15 || f.data[0] !== s - 1)) {
+        throw new Error(`nom du preset DSP 204 U${String(s).padStart(2, '0')} invalide`);
+      }
       presets.push({ slot: s, name: decodeAscii(f.data, 1), user: flags[s - 1] === 0xff });
       onName?.();
     }
@@ -354,6 +406,10 @@ export class DeviceSession extends Emitter<SessionEvents> {
     for (let p = 0; p < m.pages; p++) {
       const f = await this.request(cmd.readPage(p), [REPLY_PAGE]);
       if (f.data[0] !== p) throw new Error(`page ${p} attendue, ${f.data[0]} reçue`);
+      const expected = 1 + Math.min(m.pageSize, m.configSize - p * m.pageSize);
+      if (m.id === 'dsp204' && f.data.length !== expected) {
+        throw new Error(`page ${p} : ${f.data.length} octets reçus au lieu de ${expected}`);
+      }
       buf.set(f.data.subarray(1), p * m.pageSize);
       onPage?.(p + 1);
     }
@@ -392,6 +448,7 @@ export class DeviceSession extends Emitter<SessionEvents> {
    * it holds a preset now): a read overtaken that way is never published, the next one is.
    */
   scan(): Promise<FoundState | null> {
+    if (!this.model?.safeEepromRead) return Promise.resolve(null);
     if (this.scanning) { this.rescan = true; return this.scanning; }
     const run = async (): Promise<FoundState | null> => {
       let r: FoundState | null = null;
@@ -613,7 +670,10 @@ export class DeviceSession extends Emitter<SessionEvents> {
     this.meterTimer = setInterval(() => {
       if (!this.model || this.queue.length > 2) return; // edits first, the keepalive can wait
       this.request(cmd.meters(), [CMD.METERS], { low: true })
-        .then((f) => this.emit('meters', decodeMeters(f.data, this.model!.inputs, this.model!.outputs)))
+        .then((f) => {
+          if (this.model?.id === 'dsp204' && f.data.length !== 38) throw new Error(`vumètres DSP 204 invalides : ${f.data.length} octets au lieu de 38`);
+          this.emit('meters', decodeMeters(f.data, this.model!.inputs, this.model!.outputs));
+        })
         .catch(() => { /* dropped or timeout: next tick */ });
     }, this.opts.meterIntervalMs);
   }
@@ -622,6 +682,7 @@ export class DeviceSession extends Emitter<SessionEvents> {
   // ------------------------------------------------------------------ editing
   /** Apply an edit locally (optimistic) and send it. */
   apply(action: Action): Promise<void> {
+    if (this.model?.control !== 'read-write') return Promise.reject(new Error(`${this.model?.name ?? 'appareil'} disponible en lecture seule`));
     const cfg = this.snap.config;
     if (!cfg) return Promise.reject(new Error('pas de configuration'));
     const cmds = actionCommands(cfg, action);
@@ -679,6 +740,7 @@ export class DeviceSession extends Emitter<SessionEvents> {
   }
 
   async factoryReset(): Promise<void> {
+    if (this.model?.control !== 'read-write') throw new Error(`${this.model?.name ?? 'appareil'} disponible en lecture seule`);
     this.setStatus('busy');
     try { await this.request(cmd.factoryReset(), [CMD.ACK], { timeoutMs: 20000 }); } catch { /* the firmware may answer late */ }
     await this.sync();

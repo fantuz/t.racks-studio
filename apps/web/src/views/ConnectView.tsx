@@ -18,6 +18,7 @@ export function ConnectView(): React.JSX.Element {
   const backend = useApp((s) => s.backend);
   const mode = useApp((s) => s.mode);
   const role = useApp((s) => s.role);
+  const readOnly = useApp((s) => s.readOnly);
   return (
     <div className="page dense cx-page">
       <div className="page-head"><h1>{t('Connexion')}</h1></div>
@@ -25,7 +26,7 @@ export function ConnectView(): React.JSX.Element {
       <div className="cards cx-cards">
         <ModeCard />
         <DevicesCard />
-        {backend && role === 'admin' && (mode === 'bridge' ? <AddOnBridge backend={backend} /> : <AddInBrowser backend={backend} />)}
+        {backend && role === 'admin' && !readOnly && (mode === 'bridge' ? <AddOnBridge backend={backend} /> : <AddInBrowser backend={backend} />)}
       </div>
     </div>
   );
@@ -44,7 +45,7 @@ function ModeCard(): React.JSX.Element {
   const saved = useApp((s) => s.prefs.bridgeUrl);
   const [addr, setAddr] = useState(saved.replace(/^wss?:\/\//, '').replace(/\/ws$/, ''));
   const changeRole = async (): Promise<void> => {
-    const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'numeric', ok: t('Valider') });
+    const pin = await promptDialog({ title: t('Code d’accès'), message: t('Code administrateur (tous les réglages) ou opérateur (volumes, mutes, rappel de presets).'), label: t('Code'), inputMode: 'text', maxLength: 128, secret: true, ok: t('Valider') });
     if (pin) await login(pin);
   };
   const connect = async (a: string): Promise<void> => {
@@ -90,12 +91,13 @@ function DevicesCard(): React.JSX.Element {
   const devices = useApp((s) => s.devices);
   const current = useApp((s) => s.current);
   const role = useApp((s) => s.role);
+  const readOnly = useApp((s) => s.readOnly);
   const backend = useApp((s) => s.backend);
   return (
     <Card className="cx-dev" title={t('Appareils mémorisés')} subtitle={devices.length ? t('Les appareils déjà utilisés restent dans cette liste : connectez-vous à celui que vous voulez piloter. Plusieurs peuvent être connectés à la fois.') : undefined}>
       {devices.length === 0 && <p className="muted">{t('Aucun appareil pour l’instant.')}</p>}
       <div className="devs">
-        {devices.map((d) => backend && <DeviceRow key={d.key} d={d} current={d.key === current} admin={role === 'admin'} operate={role !== 'viewer'} backend={backend} />)}
+        {devices.map((d) => backend && <DeviceRow key={d.key} d={d} current={d.key === current} admin={role === 'admin' && !readOnly} operate={role !== 'viewer'} backend={backend} />)}
       </div>
     </Card>
   );
@@ -375,7 +377,7 @@ function AddDemo({ onAdd, name }: AddProps): React.JSX.Element {
   return (
     <div className="form add-form">
       <p className="small">{t('Un DSP simulé, qui se comporte comme le vrai (mêmes réglages, mêmes réponses, vumètres animés) : idéal pour découvrir t.racks Studio ou préparer un preset sans le matériel.')}</p>
-      <div><Segmented label={t('Modèle')} value={model} onChange={setModel} options={[{ value: 'dsp206', label: t('DSP 206 (2 × 6)') }, { value: 'dsp408', label: t('DSP 408 (4 × 8)') }]} /></div>
+      <div><Segmented label={t('Modèle')} value={model} onChange={setModel} options={[{ value: 'dsp204', label: t('DSP 204 (2 × 4)') }, { value: 'dsp206', label: t('DSP 206 (2 × 6)') }, { value: 'dsp408', label: t('DSP 408 (4 × 8)') }]} /></div>
       {name}
       <div className="row"><Button kind="primary" icon="plus" onClick={() => onAdd({ kind: 'demo', model })}>{tx('Ajouter un {0} de démonstration', MODELS[model].name)}</Button></div>
     </div>
@@ -412,7 +414,7 @@ function AddInBrowser({ backend }: { backend: Backend }): React.JSX.Element {
           <h3><Icon name="demo" size={18} />{' '}{t('Démo')}</h3>
           <p className="small muted">{t('Un DSP simulé dans le navigateur, sans matériel.')}</p>
           <div className="row">
-            <Segmented label={t('Modèle')} value={model} onChange={setModel} options={[{ value: 'dsp206', label: '206' }, { value: 'dsp408', label: '408' }]} />
+            <Segmented label={t('Modèle')} value={model} onChange={setModel} options={[{ value: 'dsp204', label: '204' }, { value: 'dsp206', label: '206' }, { value: 'dsp408', label: '408' }]} />
             <Button kind="primary" icon="plus" onClick={async () => added(await run(t('Ajout'), () => backend.addDevice({ kind: 'demo', model, deviceId })))}>{t('Ajouter')}</Button>
           </div>
         </div>

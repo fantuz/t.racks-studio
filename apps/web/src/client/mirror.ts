@@ -240,9 +240,10 @@ export class DeviceMirror {
 
   // ------------------------------------------------------------------ outbound
   get model() { return this.config ? MODELS[this.config.model] : this.snap?.model ? MODELS[this.snap.model] : null; }
-  get readOnly(): boolean { return this.backend.role === 'viewer' || this.snap?.status === 'locked'; }
+  get readOnly(): boolean { return this.backend.readOnly || this.backend.role === 'viewer' || this.snap?.status === 'locked' || this.model?.control === 'read-only'; }
 
   apply(input: Action, opts: { record?: boolean } = {}): void {
+    if (this.readOnly) { this.onError('Appareil disponible en lecture seule.'); return; }
     const before = this.config;
     if (!before) return;
     let a: Action;
