@@ -73,7 +73,9 @@ sur l’appareil.
 1. **Dans t.racks Studio** : ouvrez Outils > Trames, mettez en pause après chaque phase importante
    (connexion, opération refusée, reconnexion), puis téléchargez le fichier `trames_….txt`. La pause
    fige une copie indépendante ; l’en-tête de l’export précise que les octets sont `commande données…`
-   et non l’enveloppe du transport. Copiez aussi Outils > Journal.
+   et non l’enveloppe du transport, ainsi que l’identifiant public de l’appareil et la session. Une
+   reconnexion remet l’historique live à zéro ; l’export contient toute la copie filtrée conservée,
+   même si l’écran n’en affiche que les 400 dernières lignes. Copiez aussi Outils > Journal.
 2. **Le même essai avec le logiciel Windows**, pour comparer, en enregistrant ses échanges :
    - Ethernet : [Wireshark](https://www.wireshark.org) avec le filtre `tcp.port == 9761`, puis
      enregistrez la capture (`.pcapng`) ;

@@ -361,20 +361,34 @@ describe('bridge server (open access)', () => {
     }
   });
 
-  it('coalesces telemetry under backpressure without dropping reliable RPC replies', async () => {
+  it('coalesces replaceable telemetry but preserves ordered audit frames under backpressure', async () => {
     const c = new TestClient(url);
     try {
       await c.open();
       await c.req({ t: 'hello' });
       await c.req({ t: 'subscribe', key: KEY, debug: true });
-      const prefix = 'a'.repeat(600 * 1024);
-      hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: CMD.METERS, hex: `${prefix}FIRST`, t: 1 });
-      hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: CMD.METERS, hex: `${prefix}SECOND`, t: 2 });
-      const frame = await c.wait((m) => m.t === 'frame' && typeof m.hex === 'string' && m.hex.endsWith('SECOND'));
-      expect(frame.hex).not.toContain('FIRST');
+      const socket = (c.ws as unknown as { _socket: { pause(): void; resume(): void } })._socket;
+      socket.pause();
+      const dense = Array.from({ length: 160_000 }, () => -20);
+      hub.emit('meters', KEY, { db: dense, status: 1 });
+      hub.emit('meters', KEY, { db: dense, status: 2 });
+      // Synthetic large records cross the soft backpressure boundary. The earlier forbidden opcode
+      // is intentionally conspicuous: it must arrive before the later meter frame or the audit fails.
+      const padding = 'aa '.repeat(200 * 1024);
+      hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: 0x20, hex: `20 ${padding}01`, t: 1 });
+      hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: CMD.METERS, hex: `40 ${padding}02`, t: 2 });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      socket.resume();
+      const first = await c.wait((m) => m.t === 'frame' && m.cmd === 0x20);
+      const second = await c.wait((m) => m.t === 'frame' && m.cmd === CMD.METERS);
+      expect(first).toMatchObject({ cmd: 0x20, at: 1 });
+      expect(second).toMatchObject({ cmd: CMD.METERS, at: 2 });
+      expect(c.msgs.indexOf(first)).toBeLessThan(c.msgs.indexOf(second));
+      await expect(c.wait((m) => m.t === 'meters' && m.status === 2)).resolves.toMatchObject({ status: 2 });
+      expect(c.msgs.some((m) => m.t === 'meters' && m.status === 1)).toBe(false);
       expect(await c.req({ t: 'devices' })).toMatchObject({ ok: true });
     } finally { c.close(); }
-  });
+  }, 15_000);
 
   it('terminates a slow consumer rather than silently dropping large RPC results', async () => {
     const c = new TestClient(url);

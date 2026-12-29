@@ -7,7 +7,7 @@ import { decodeMeters, type Meters } from './meters.ts';
 import { cloneConfig, parseConfig, serializeConfig, type DeviceConfig } from './config.ts';
 import { configFromRecord, EEPROM_READ_MAX, presetRecordAddress, sameStoredSettings, storedConfigBytes } from './eeprom.ts';
 import { decodeUnitSystem, UNIT_SYSTEM_BYTES, type UnitFile, type UnitPreset } from './files.ts';
-import { encodeFrame, FrameParser, MAX_DATA, toHex, type Frame } from './frame.ts';
+import { encodeFrame, ETX0, ETX1, FrameParser, MAX_DATA, STX0, STX1, toHex, type Frame } from './frame.ts';
 import { MODELS, modelFromVersion, type ModelId, type ModelSpec } from './models.ts';
 import { actionCommands, actionKey, applyAction, configToActions, countChanges, diffActions, type Action } from './state.ts';
 import { EEPROM } from './commands.ts';
@@ -126,7 +126,14 @@ export function parseSessionFramePayload(value: unknown): SessionFramePayload | 
   if (v.format !== SESSION_FRAME_FORMAT || !Number.isInteger(v.cmd) || (v.cmd as number) < 0 || (v.cmd as number) > 0xff) return null;
   if (typeof v.hex !== 'string' || !SESSION_HEX.test(v.hex)) return null;
   if ((v.hex.length + 1) / 3 > MAX_DATA + 1) return null;
-  const first = Number.parseInt(v.hex.slice(0, 2), 16);
+  const bytes = v.hex.split(' ').map((byte) => Number.parseInt(byte, 16));
+  const first = bytes[0];
+  // A LOGIN command (0x10) followed by 0x02 can otherwise make a complete wire frame look like a
+  // command-data payload. Reject any structurally recognizable transport envelope explicitly.
+  if (
+    bytes.length >= 9 && bytes[0] === STX0 && bytes[1] === STX1 && bytes[4] >= 1
+    && bytes.length === bytes[4] + 8 && bytes.at(-3) === ETX0 && bytes.at(-2) === ETX1
+  ) return null;
   return first === v.cmd ? { format: SESSION_FRAME_FORMAT, cmd: first, hex: v.hex } : null;
 }
 

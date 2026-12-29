@@ -3,7 +3,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
-  channelResponse, CMD, DELAY_FS, ext, EXT_COMMANDS, extFrame, extHex, freqHzToRaw, freqRawToHz, logFreqs, MODELS, SESSION_FRAME_FORMAT, SPEED_OF_SOUND,
+  channelResponse, CMD, DELAY_FS, ext, EXT_COMMANDS, extFrame, extHex, freqHzToRaw, freqRawToHz, logFreqs, MODELS, SPEED_OF_SOUND,
   type ExtKind, type Xover,
 } from '@dsp-studio/protocol';
 import { confirmDialog, setLanguage, setPrefs, setState, toast, useApp, useCanEdit, useDevice, useFrames } from '../state/store.ts';
@@ -15,7 +15,7 @@ import { colorOf, labelOf } from '../ui/channels.tsx';
 import { decimalSep, fmtHzShort, fmtNumber, P } from '../ui/format.ts';
 import { SLOPE_OPTIONS } from '../editors/editors.tsx';
 import { APP_VERSION } from '../client/types.ts';
-import { FRAME_HISTORY_LIMIT, FRAME_METER_LIMIT, snapshotFrameLines, visibleFrameLines, type FrameLine } from '../client/frame-audit.ts';
+import { exportFrameLines, frameAuditHeader, snapshotFrameAudit, visibleFrameLines, type FrameAuditSnapshot } from '../client/frame-audit.ts';
 import { downloadFile, stamp } from '../app/files.ts';
 import { LANGS, locale, t, tm, tx } from '../i18n.tsx';
 
@@ -316,25 +316,29 @@ const fmtTime = (t: number): string => {
 function FramesCard(): React.JSX.Element {
   const { mirror } = useDevice();
   const frames = useFrames();
-  const [paused, setPaused] = useState<FrameLine[] | null>(null);
+  const [paused, setPaused] = useState<FrameAuditSnapshot | null>(null);
   const [hidePolls, setHidePolls] = useState(true);
+  const frameSession = mirror?.frameSession ?? -1;
   useEffect(() => {
+    setPaused(null);
     if (!mirror) return;
     mirror.setDebug(true);
     return () => mirror.setDebug(false);
   }, [mirror]);
+  useEffect(() => setPaused(null), [frameSession]);
   if (!mirror) return <Card title={t('Trames')}><p className="muted">{t('Choisissez d’abord un appareil.')}</p></Card>;
-  const source = paused ?? frames;
+  const context = mirror.frameAuditContext();
+  const source = paused?.lines ?? frames;
   const list = visibleFrameLines(source, hidePolls);
+  const exported = exportFrameLines(source, hidePolls);
   const text = (): string => [
-    '# t.racks-studio frame-audit v1',
-    `# payload=${SESSION_FRAME_FORMAT}; bytes=command data...; retained<=${FRAME_HISTORY_LIMIT}; meter-polls<=${FRAME_METER_LIMIT}`,
-    ...list.map((f) => `${fmtTime(f.at)} ${f.dir === 'tx' ? '>' : '<'} ${f.hex}`),
+    ...frameAuditHeader(paused?.context ?? context),
+    ...exported.map((f) => `${fmtTime(f.at)} ${f.dir === 'tx' ? '>' : '<'} ${f.hex}`),
   ].join('\n');
   return (
     <Card title={t('Trames échangées')} subtitle={t('Ce que t.racks Studio envoie au DSP et ce qu’il répond (menu Help > HidData du logiciel Windows).')} className="frames-card"
       actions={<>
-        <Button small icon={paused ? 'play' : 'stop'} onClick={() => setPaused(paused ? null : snapshotFrameLines(frames))}>{paused ? t('Reprendre') : t('Pause')}</Button>
+        <Button small icon={paused ? 'play' : 'stop'} onClick={() => setPaused(paused ? null : snapshotFrameAudit(frames, context))}>{paused ? t('Reprendre') : t('Pause')}</Button>
         <Button small icon="trash" onClick={() => { mirror.clearFrames(); setPaused(null); }}>{t('Effacer')}</Button>
         <Button small icon="copy" onClick={() => copyText(text())}>{t('Copier')}</Button>
         <Button small icon="download" onClick={() => downloadFile(`${t('trames')}_${stamp()}.txt`, text(), 'text/plain')}>{t('Télécharger')}</Button>

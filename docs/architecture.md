@@ -171,8 +171,9 @@ Sécurité :
   jokers sont refusés ;
 - les connexions et tentatives d’ouverture sont bornées globalement et par adresse ; chaque écran
   a des plafonds de messages et d’octets en attente. Sa fermeture annule les sondages en cours et
-  ferme leur transport ; sous pression, seuls les vumètres, instantanés et trames de diagnostic sont
-  regroupés, tandis qu’une réponse RPC qui ne peut plus être livrée ferme explicitement la connexion ;
+  ferme leur transport ; sous pression, seuls les vumètres et instantanés remplaçables sont regroupés.
+  Les trames de diagnostic et réponses RPC restent ordonnées et fiables ; la connexion est fermée
+  explicitement avant d’en abandonner une, afin qu’un audit incomplet ne puisse pas paraître complet ;
   le débit d’ouverture emploie un compteur fixe par adresse et un cache LRU strictement borné, donc
   ni les refus répétés ni un flot de nouvelles adresses ne font croître la mémoire conservée ;
 - la démo publique en conteneur est la seule exception d’écoute générique : Host et Origin doivent
@@ -188,7 +189,9 @@ Sécurité :
   vérifie le format, la commande, les octets, le sens et l’horodatage avant de les conserver. Son
   historique est borné à 800 événements, dont au plus 200 lectures de vumètres ; les lectures sont
   évincées avant les événements d’identité, configuration et verrouillage. **Pause** prend une copie
-  indépendante, et l’export indique le format exact afin que les octets restent auditables ;
+  indépendante étiquetée avec l’appareil et la session ; une reconnexion commence un nouvel historique.
+  L’écran ne rend que les 400 dernières lignes, mais l’export reprend toute la copie filtrée conservée
+  (jusqu’à 800) et indique le format exact afin que les octets restent auditables ;
 - les instantanés d’un lecteur ou opérateur ne contiennent que l’identifiant et l’adresse IP du
   système, jamais sa mémoire brute ni les champs susceptibles de contenir des mots de passe ;
 - chaque appareil a un identifiant public aléatoire stable ; la clé dérivée du transport reste dans

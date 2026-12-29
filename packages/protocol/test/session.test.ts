@@ -28,6 +28,7 @@ describe('DeviceSession against the virtual DSP', () => {
     expect(parseSessionFramePayload({ format: SESSION_FRAME_FORMAT, cmd: 0x40, hex: '' })).toBeNull();
     expect(parseSessionFramePayload({ format: SESSION_FRAME_FORMAT, cmd: 0x40, hex: '40 0' })).toBeNull();
     expect(parseSessionFramePayload({ format: SESSION_FRAME_FORMAT, cmd: 0x40, hex: '10 02 01 00 01 40 10 03 41' })).toBeNull();
+    expect(parseSessionFramePayload({ format: SESSION_FRAME_FORMAT, cmd: 0x10, hex: '10 02 00 01 01 40 10 03 42' })).toBeNull();
     expect(parseSessionFramePayload({ format: 'wire-v1', cmd: 0x40, hex: '40' })).toBeNull();
     await s.close();
   });

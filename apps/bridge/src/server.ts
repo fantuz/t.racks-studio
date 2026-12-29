@@ -369,7 +369,9 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   const telemetryKey = (msg: unknown): string | null => {
     if (!msg || typeof msg !== 'object') return null;
     const value = msg as { t?: unknown; key?: unknown };
-    return ['meters', 'snapshot', 'frame'].includes(String(value.t)) ? `${String(value.t)}:${String(value.key ?? '')}` : null;
+    // Frame audit is evidence, not disposable telemetry: it must retain order or the connection
+    // must fail loudly at the hard bound. Only replaceable current-state events may coalesce.
+    return ['meters', 'snapshot'].includes(String(value.t)) ? `${String(value.t)}:${String(value.key ?? '')}` : null;
   };
   const rememberTelemetry = (c: Client, key: string, payload: string): void => {
     const old = c.telemetry.get(key);
@@ -421,8 +423,8 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       }
       return;
     }
-    // Reliable replies and state changes are never silently discarded. A peer
-    // that cannot receive them is disconnected so all of its pending RPCs fail.
+    // Reliable replies, state changes and diagnostic frames are never silently discarded. A peer
+    // that cannot receive them is disconnected so pending RPCs and the audit session fail loudly.
     if (c.ws.bufferedAmount + size >= WS_RESOURCE_LIMITS.outboundHardBytes) { stopClient(c); return; }
     writeSocket(c, payload);
   };
