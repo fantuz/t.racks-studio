@@ -3,7 +3,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
-  channelResponse, CMD, DELAY_FS, ext, EXT_COMMANDS, extFrame, extHex, freqHzToRaw, freqRawToHz, logFreqs, MODELS, SPEED_OF_SOUND,
+  channelResponse, CMD, DELAY_FS, ext, EXT_COMMANDS, extFrame, extHex, freqHzToRaw, freqRawToHz, logFreqs, MODELS, SESSION_FRAME_FORMAT, SPEED_OF_SOUND,
   type ExtKind, type Xover,
 } from '@dsp-studio/protocol';
 import { confirmDialog, setLanguage, setPrefs, setState, toast, useApp, useCanEdit, useDevice, useFrames } from '../state/store.ts';
@@ -15,7 +15,7 @@ import { colorOf, labelOf } from '../ui/channels.tsx';
 import { decimalSep, fmtHzShort, fmtNumber, P } from '../ui/format.ts';
 import { SLOPE_OPTIONS } from '../editors/editors.tsx';
 import { APP_VERSION } from '../client/types.ts';
-import type { FrameLine } from '../client/mirror.ts';
+import { FRAME_HISTORY_LIMIT, FRAME_METER_LIMIT, snapshotFrameLines, visibleFrameLines, type FrameLine } from '../client/frame-audit.ts';
 import { downloadFile, stamp } from '../app/files.ts';
 import { LANGS, locale, t, tm, tx } from '../i18n.tsx';
 
@@ -308,10 +308,6 @@ function Rs232Card(): React.JSX.Element {
 
 // --------------------------------------------------------------------------- frames (HidData)
 const CMD_NAMES = new Map<number, string>(Object.entries(CMD).map(([k, v]) => [v as number, k]));
-function frameCmd(hex: string): number | null {
-  const b = hex.split(' ');
-  return b[0] === '10' && b[1] === '02' && b.length > 5 ? parseInt(b[5], 16) : null;
-}
 const fmtTime = (t: number): string => {
   const d = new Date(t);
   return `${d.toLocaleTimeString(locale())}${decimalSep()}${String(d.getMilliseconds()).padStart(3, '0')}`;
@@ -329,12 +325,16 @@ function FramesCard(): React.JSX.Element {
   }, [mirror]);
   if (!mirror) return <Card title={t('Trames')}><p className="muted">{t('Choisissez d’abord un appareil.')}</p></Card>;
   const source = paused ?? frames;
-  const list = source.filter((f) => !hidePolls || frameCmd(f.hex) !== CMD.METERS).slice(-400);
-  const text = (): string => list.map((f) => `${fmtTime(f.at)} ${f.dir === 'tx' ? '>' : '<'} ${f.hex}`).join('\n');
+  const list = visibleFrameLines(source, hidePolls);
+  const text = (): string => [
+    '# t.racks-studio frame-audit v1',
+    `# payload=${SESSION_FRAME_FORMAT}; bytes=command data...; retained<=${FRAME_HISTORY_LIMIT}; meter-polls<=${FRAME_METER_LIMIT}`,
+    ...list.map((f) => `${fmtTime(f.at)} ${f.dir === 'tx' ? '>' : '<'} ${f.hex}`),
+  ].join('\n');
   return (
     <Card title={t('Trames échangées')} subtitle={t('Ce que t.racks Studio envoie au DSP et ce qu’il répond (menu Help > HidData du logiciel Windows).')} className="frames-card"
       actions={<>
-        <Button small icon={paused ? 'play' : 'stop'} onClick={() => setPaused(paused ? null : frames.slice())}>{paused ? t('Reprendre') : t('Pause')}</Button>
+        <Button small icon={paused ? 'play' : 'stop'} onClick={() => setPaused(paused ? null : snapshotFrameLines(frames))}>{paused ? t('Reprendre') : t('Pause')}</Button>
         <Button small icon="trash" onClick={() => { mirror.clearFrames(); setPaused(null); }}>{t('Effacer')}</Button>
         <Button small icon="copy" onClick={() => copyText(text())}>{t('Copier')}</Button>
         <Button small icon="download" onClick={() => downloadFile(`${t('trames')}_${stamp()}.txt`, text(), 'text/plain')}>{t('Télécharger')}</Button>
@@ -346,12 +346,11 @@ function FramesCard(): React.JSX.Element {
       <div className="frames" role="log" aria-live="off">
         {list.length === 0 && <p className="muted small">{t('Aucune trame pour l’instant : modifiez un réglage pour en voir passer.')}</p>}
         {list.map((f, i) => {
-          const c = frameCmd(f.hex);
           return (
             <div key={`${f.at}-${i}`} className={`frame frame-${f.dir}`}>
               <span className="frame-t">{fmtTime(f.at)}</span>
               <span className="frame-dir" title={f.dir === 'tx' ? t('envoyée') : t('reçue')}>{f.dir === 'tx' ? '→' : '←'}</span>
-              <span className="frame-cmd">{c === null ? '' : CMD_NAMES.get(c) ?? `0x${c.toString(16)}`}</span>
+              <span className="frame-cmd">{CMD_NAMES.get(f.cmd) ?? `0x${f.cmd.toString(16)}`}</span>
               <code className="frame-hex">{f.hex}</code>
             </div>
           );

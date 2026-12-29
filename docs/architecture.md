@@ -183,6 +183,12 @@ Sécurité :
   supprimé avant d’accorder la capacité ; `--sandbox` seul ne l’accorde pas ;
 - l’état HTTP public est expurgé ; les trames brutes, chemins de ports et données de bibliothèque
   sont réservés à l’administrateur ;
+- les événements de diagnostic ont un contrat nommé `command-data-v1` : le premier octet est la
+  commande, suivi uniquement de ses données (pas de fausse enveloppe `10 02 …`). Le navigateur
+  vérifie le format, la commande, les octets, le sens et l’horodatage avant de les conserver. Son
+  historique est borné à 800 événements, dont au plus 200 lectures de vumètres ; les lectures sont
+  évincées avant les événements d’identité, configuration et verrouillage. **Pause** prend une copie
+  indépendante, et l’export indique le format exact afin que les octets restent auditables ;
 - les instantanés d’un lecteur ou opérateur ne contiennent que l’identifiant et l’adresse IP du
   système, jamais sa mémoire brute ni les champs susceptibles de contenir des mots de passe ;
 - chaque appareil a un identifiant public aléatoire stable ; la clé dérivée du transport reste dans

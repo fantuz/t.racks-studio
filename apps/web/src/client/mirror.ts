@@ -11,9 +11,11 @@ import {
   type Action, type DeviceConfig, type DeviceInfo, type LevelerState, type ProxyState, type SessionSnapshot,
 } from '@dsp-studio/protocol';
 import type { Backend } from './types.ts';
+import { appendFrameLine, normalizeFrameLine, type FrameLine } from './frame-audit.ts';
+
+export type { FrameLine } from './frame-audit.ts';
 
 export interface UndoEntry { key: string; action: Action; inverse: Action[]; redo: Action[]; at: number }
-export interface FrameLine { dir: 'tx' | 'rx'; hex: string; at: number }
 export interface MeterState {
   db: number[];
   status: number;
@@ -160,8 +162,9 @@ export class DeviceMirror {
       b.on('proxy', (e) => { if (e.key === this.key) this.setProxy(e.state); }),
       b.on('frame', (e) => {
         if (e.key !== this.key) return;
-        this.frames.push({ dir: e.dir, hex: e.hex, at: e.at });
-        if (this.frames.length > 800) this.frames.splice(0, this.frames.length - 800);
+        const line = normalizeFrameLine(e);
+        if (!line) return;
+        appendFrameLine(this.frames, line);
         this.frameRev++;
         for (const f of this.frameListeners) f();
       }),

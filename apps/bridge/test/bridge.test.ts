@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { connect as netConnect, createServer as createNetServer, type AddressInfo } from 'node:net';
 import WebSocket from 'ws';
-import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState, type SourceSpec } from '@dsp-studio/protocol';
+import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, SESSION_FRAME_FORMAT, type ProxyState, type SourceSpec } from '@dsp-studio/protocol';
 import { Hub, type DeviceInfo } from '../src/hub.ts';
 import { Library } from '../src/library.ts';
 import { Levelers } from '../src/leveler.ts';
@@ -368,8 +368,8 @@ describe('bridge server (open access)', () => {
       await c.req({ t: 'hello' });
       await c.req({ t: 'subscribe', key: KEY, debug: true });
       const prefix = 'a'.repeat(600 * 1024);
-      hub.emit('frame', KEY, { dir: 'rx', hex: `${prefix}FIRST`, t: 1 });
-      hub.emit('frame', KEY, { dir: 'rx', hex: `${prefix}SECOND`, t: 2 });
+      hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: CMD.METERS, hex: `${prefix}FIRST`, t: 1 });
+      hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: CMD.METERS, hex: `${prefix}SECOND`, t: 2 });
       const frame = await c.wait((m) => m.t === 'frame' && typeof m.hex === 'string' && m.hex.endsWith('SECOND'));
       expect(frame.hex).not.toContain('FIRST');
       expect(await c.req({ t: 'devices' })).toMatchObject({ ok: true });
@@ -556,12 +556,14 @@ describe('bridge server (PIN roles)', () => {
     await expect(o.wait((m) => m.t === 'proxy')).resolves.toMatchObject({ key: PUBLIC_KEY, state: { reference: null } });
     hub.emit('external', KEY, { changes: 1 });
     await expect(v.wait((m) => m.t === 'external')).resolves.toMatchObject({ key: PUBLIC_KEY });
-    hub.emit('frame', KEY, { dir: 'rx', hex: 'aa', t: 1 });
-    await expect(a.wait((m) => m.t === 'frame' && m.hex === 'aa')).resolves.toMatchObject({ key: PUBLIC_KEY, hex: 'aa' });
+    hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: 0xaa, hex: 'aa', t: 1 });
+    await expect(a.wait((m) => m.t === 'frame' && m.hex === 'aa')).resolves.toMatchObject({
+      key: PUBLIC_KEY, dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: 0xaa, hex: 'aa', at: 1,
+    });
     expect((await a.req({ t: 'hello' })).value).toMatchObject({ role: 'viewer' });
     await expect(a.wait(redacted)).resolves.toMatchObject({ t: 'snapshot' });
     expect(await a.req({ t: 'subscribe', key: KEY })).toMatchObject({ ok: false, error: 'appareil inconnu' });
-    hub.emit('frame', KEY, { dir: 'rx', hex: 'bb', t: 2 });
+    hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: 0xbb, hex: 'bb', t: 2 });
     await expect(a.wait((m) => m.t === 'frame' && m.hex === 'bb', 100)).rejects.toThrow('timeout');
     expect((await a.req({ t: 'hello', pin: '4321' })).value).toMatchObject({ role: 'admin' });
     expect(await a.req({ t: 'action', key: KEY, action: { t: 'phase', ch: 4, inv: true } })).toMatchObject({ ok: true });

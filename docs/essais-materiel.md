@@ -70,8 +70,10 @@ sur l’appareil.
 
 ## Si quelque chose diffère
 
-1. **Dans t.racks Studio** : ouvrez Outils > Trames, refaites l’opération, puis Pause et Télécharger
-   (fichier `trames_….txt`). Copiez aussi Outils > Journal.
+1. **Dans t.racks Studio** : ouvrez Outils > Trames, mettez en pause après chaque phase importante
+   (connexion, opération refusée, reconnexion), puis téléchargez le fichier `trames_….txt`. La pause
+   fige une copie indépendante ; l’en-tête de l’export précise que les octets sont `commande données…`
+   et non l’enveloppe du transport. Copiez aussi Outils > Journal.
 2. **Le même essai avec le logiciel Windows**, pour comparer, en enregistrant ses échanges :
    - Ethernet : [Wireshark](https://www.wireshark.org) avec le filtre `tcp.port == 9761`, puis
      enregistrez la capture (`.pcapng`) ;

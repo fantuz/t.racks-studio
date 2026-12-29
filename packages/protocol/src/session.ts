@@ -7,7 +7,7 @@ import { decodeMeters, type Meters } from './meters.ts';
 import { cloneConfig, parseConfig, serializeConfig, type DeviceConfig } from './config.ts';
 import { configFromRecord, EEPROM_READ_MAX, presetRecordAddress, sameStoredSettings, storedConfigBytes } from './eeprom.ts';
 import { decodeUnitSystem, UNIT_SYSTEM_BYTES, type UnitFile, type UnitPreset } from './files.ts';
-import { encodeFrame, FrameParser, toHex, type Frame } from './frame.ts';
+import { encodeFrame, FrameParser, MAX_DATA, toHex, type Frame } from './frame.ts';
 import { MODELS, modelFromVersion, type ModelId, type ModelSpec } from './models.ts';
 import { actionCommands, actionKey, applyAction, configToActions, countChanges, diffActions, type Action } from './state.ts';
 import { EEPROM } from './commands.ts';
@@ -101,6 +101,40 @@ export interface RestoreReport {
   changes: number;
 }
 
+/**
+ * Diagnostic bytes published by DeviceSession. `hex` is deliberately the command byte followed by
+ * its data bytes, not the `10 02 ... 10 03 checksum` transport envelope. Keeping the format named
+ * and the command explicit prevents diagnostic clients from guessing offsets.
+ */
+export const SESSION_FRAME_FORMAT = 'command-data-v1' as const;
+export interface SessionFramePayload {
+  format: typeof SESSION_FRAME_FORMAT;
+  cmd: number;
+  hex: string;
+}
+export interface SessionFrameEvent extends SessionFramePayload {
+  dir: 'tx' | 'rx';
+  t: number;
+}
+
+const SESSION_HEX = /^[0-9a-f]{2}(?: [0-9a-f]{2})*$/;
+
+/** Validates an untrusted diagnostic payload and rejects ambiguous/full-wire/malformed records. */
+export function parseSessionFramePayload(value: unknown): SessionFramePayload | null {
+  if (!value || typeof value !== 'object') return null;
+  const v = value as Partial<SessionFramePayload>;
+  if (v.format !== SESSION_FRAME_FORMAT || !Number.isInteger(v.cmd) || (v.cmd as number) < 0 || (v.cmd as number) > 0xff) return null;
+  if (typeof v.hex !== 'string' || !SESSION_HEX.test(v.hex)) return null;
+  if ((v.hex.length + 1) / 3 > MAX_DATA + 1) return null;
+  const first = Number.parseInt(v.hex.slice(0, 2), 16);
+  return first === v.cmd ? { format: SESSION_FRAME_FORMAT, cmd: first, hex: v.hex } : null;
+}
+
+function sessionFramePayload(cmdByte: number, data: ArrayLike<number>): SessionFramePayload {
+  const cmdValue = cmdByte & 0xff;
+  return { format: SESSION_FRAME_FORMAT, cmd: cmdValue, hex: toHex([cmdValue, ...Array.from(data)]) };
+}
+
 type Listener<T> = (v: T) => void;
 class Emitter<E extends Record<string, unknown>> {
   private l: { [K in keyof E]?: Set<Listener<E[K]>> } = {};
@@ -117,7 +151,7 @@ export interface SessionEvents extends Record<string, unknown> {
   action: { action: Action; channels: number[] };
   config: DeviceConfig;
   meters: Meters;
-  frame: { dir: 'tx' | 'rx'; hex: string; t: number };
+  frame: SessionFrameEvent;
   error: string;
   /** a scan read the whole device */
   found: FoundState;
@@ -248,7 +282,7 @@ export class DeviceSession extends Emitter<SessionEvents> {
 
   // ------------------------------------------------------------------ low level
   private onFrame(f: Frame): void {
-    this.emit('frame', { dir: 'rx', hex: toHex([f.cmd, ...f.data]), t: Date.now() });
+    this.emit('frame', { dir: 'rx', ...sessionFramePayload(f.cmd, f.data), t: Date.now() });
     if (f.dst !== 0) return; // not for the host
     // Frames nobody waits for are dropped, among them 0xb8 / 0xbe, which the firmware sends to
     // its Ethernet module (with dst 0 too) at power on.
@@ -275,7 +309,7 @@ export class DeviceSession extends Emitter<SessionEvents> {
     this.inflight = p;
     if (FORBIDDEN.has(p.c.cmd)) { this.inflight = null; p.reject(new Error(`commande 0x${p.c.cmd.toString(16)} interdite`)); this.pump(); return; }
     const bytes = encodeFrame(p.c.cmd, p.c.data, 0, this.snap.deviceId);
-    this.emit('frame', { dir: 'tx', hex: toHex([p.c.cmd, ...p.c.data]), t: Date.now() });
+    this.emit('frame', { dir: 'tx', ...sessionFramePayload(p.c.cmd, p.c.data), t: Date.now() });
     // arm the timeout before sending: a transport may answer synchronously
     this.timer = setTimeout(() => {
       this.timer = null;
