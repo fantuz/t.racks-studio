@@ -11,9 +11,11 @@ import {
   type Action, type DeviceConfig, type DeviceInfo, type LevelerState, type ProxyState, type SessionSnapshot,
 } from '@dsp-studio/protocol';
 import type { Backend } from './types.ts';
+import { appendFrameLine, normalizeFrameLine, type FrameAuditContext, type FrameLine } from './frame-audit.ts';
+
+export type { FrameLine } from './frame-audit.ts';
 
 export interface UndoEntry { key: string; action: Action; inverse: Action[]; redo: Action[]; at: number }
-export interface FrameLine { dir: 'tx' | 'rx'; hex: string; at: number }
 export interface MeterState {
   db: number[];
   status: number;
@@ -97,6 +99,9 @@ export class DeviceMirror {
   rev = 0;
   meterRev = 0;
   frameRev = 0;
+  /** A new diagnostic subscription/reconnect starts a new, separately attributable audit session. */
+  frameSession = 0;
+  frameSessionAt = 0;
   debug = false;
   private pending: { seq: number; action: Action }[] = [];
   private seq = 0;
@@ -134,6 +139,22 @@ export class DeviceMirror {
     for (const f of this.levelerListeners) f();
   }
   private bump(): void { this.rev++; for (const f of this.listeners) f(); }
+  private beginFrameSession(): void {
+    this.frameSession++;
+    this.frameSessionAt = Date.now();
+    this.frames = [];
+    this.frameRev++;
+    for (const f of this.frameListeners) f();
+  }
+  frameAuditContext(): FrameAuditContext {
+    return {
+      deviceKey: this.key,
+      session: this.frameSession,
+      startedAt: this.frameSessionAt,
+      model: this.snap?.model ?? 'unknown',
+      version: this.snap?.version ?? '',
+    };
+  }
 
   // ------------------------------------------------------------------ life cycle
   async start(): Promise<void> {
@@ -160,8 +181,9 @@ export class DeviceMirror {
       b.on('proxy', (e) => { if (e.key === this.key) this.setProxy(e.state); }),
       b.on('frame', (e) => {
         if (e.key !== this.key) return;
-        this.frames.push({ dir: e.dir, hex: e.hex, at: e.at });
-        if (this.frames.length > 800) this.frames.splice(0, this.frames.length - 800);
+        const line = normalizeFrameLine(e);
+        if (!line) return;
+        appendFrameLine(this.frames, line);
         this.frameRev++;
         for (const f of this.frameListeners) f();
       }),
@@ -189,6 +211,7 @@ export class DeviceMirror {
 
   async resubscribe(): Promise<void> {
     if (!this.alive || this.backend.status !== 'online') return;
+    this.beginFrameSession();
     try {
       const { info, snap, leveler, proxy } = await this.backend.subscribe(this.key, this.debug);
       this.info = info;

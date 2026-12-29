@@ -12,7 +12,7 @@ import { createSecureContext } from 'node:tls';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import { t } from '@dsp-studio/i18n';
 import {
-  callSession, canApply, canCall, describeSource, DSP_TCP_PORT, sourceKey, validateAction, validateProbeMax, validateSource, type Action, type FoundModule, type Role, type SessionSnapshot, type SourceSpec,
+  callSession, canApply, canCall, describeSource, DSP_TCP_PORT, sourceKey, validateAction, validateProbeMax, validateSource, type Action, type FoundModule, type Role, type SessionFrameEvent, type SessionSnapshot, type SourceSpec,
 } from '@dsp-studio/protocol';
 import { discover, probeIds } from './discovery.ts';
 import { Hub, type DeviceInfo } from './hub.ts';
@@ -369,7 +369,9 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   const telemetryKey = (msg: unknown): string | null => {
     if (!msg || typeof msg !== 'object') return null;
     const value = msg as { t?: unknown; key?: unknown };
-    return ['meters', 'snapshot', 'frame'].includes(String(value.t)) ? `${String(value.t)}:${String(value.key ?? '')}` : null;
+    // Frame audit is evidence, not disposable telemetry: it must retain order or the connection
+    // must fail loudly at the hard bound. Only replaceable current-state events may coalesce.
+    return ['meters', 'snapshot'].includes(String(value.t)) ? `${String(value.t)}:${String(value.key ?? '')}` : null;
   };
   const rememberTelemetry = (c: Client, key: string, payload: string): void => {
     const old = c.telemetry.get(key);
@@ -421,8 +423,8 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       }
       return;
     }
-    // Reliable replies and state changes are never silently discarded. A peer
-    // that cannot receive them is disconnected so all of its pending RPCs fail.
+    // Reliable replies, state changes and diagnostic frames are never silently discarded. A peer
+    // that cannot receive them is disconnected so pending RPCs and the audit session fail loudly.
     if (c.ws.bufferedAmount + size >= WS_RESOURCE_LIMITS.outboundHardBytes) { stopClient(c); return; }
     writeSocket(c, payload);
   };
@@ -503,9 +505,9 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     toSubs(key, { t: 'action', action: a.action, origin: from?.client ?? 0, seq: from?.seq ?? 0 });
   });
   listen(o.hub, 'meters', (key: string, m: { db: number[]; status: number }) => toSubs(key, { t: 'meters', db: m.db.map((v) => Math.round(v * 10) / 10), status: m.status }));
-  listen(o.hub, 'frame', (key: string, f: { dir: string; hex: string; t: number }) => toSubs(
+  listen(o.hub, 'frame', (key: string, f: SessionFrameEvent) => toSubs(
     key,
-    { t: 'frame', dir: f.dir, hex: f.hex, at: f.t },
+    { t: 'frame', dir: f.dir, format: f.format, cmd: f.cmd, hex: f.hex, at: f.t },
     (c) => c.role === 'admin' && c.debug.has(key),
   ));
   if (o.levelers) listen(o.levelers, 'state', (key: string, state: unknown) => toSubs(key, { t: 'leveler', state }));

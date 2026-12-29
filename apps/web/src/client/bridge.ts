@@ -1,7 +1,7 @@
 // Backend over the t.racks Studio bridge (WebSocket /ws). Reconnects by itself and restores the
 // subscriptions, so a phone that sleeps or changes Wi-Fi simply picks up where it was.
 
-import type { Action, DeviceInfo, ExternalChange, FoundModule, LevelerState, ProxyOp, ProxyState, Role, SessionSnapshot, SourceSpec } from '@dsp-studio/protocol';
+import { parseSessionFramePayload, type Action, type DeviceInfo, type ExternalChange, type FoundModule, type LevelerState, type ProxyOp, type ProxyState, type Role, type SessionSnapshot, type SourceSpec } from '@dsp-studio/protocol';
 import { Emitter, type Backend, type BackendEvents, type BackendStatus, type LevelerOp, type LibraryApi, type LibraryDraft, type LibraryEntry, type LibrarySummary, type PortsInfo } from './types.ts';
 import { t } from '../i18n.tsx';
 
@@ -136,7 +136,13 @@ export class BridgeBackend implements Backend {
       case 'snapshot': this.em.emit('snapshot', { key: String(m.key), snap: m.snap as SessionSnapshot }); return;
       case 'action': this.em.emit('action', { key: String(m.key), action: m.action as Action, origin: Number(m.origin), seq: Number(m.seq) }); return;
       case 'meters': this.em.emit('meters', { key: String(m.key), db: m.db as number[], status: Number(m.status) }); return;
-      case 'frame': this.em.emit('frame', { key: String(m.key), dir: m.dir as 'tx' | 'rx', hex: String(m.hex), at: Number(m.at) }); return;
+      case 'frame': {
+        const payload = parseSessionFramePayload(m);
+        const at = Number(m.at);
+        if (!payload || (m.dir !== 'tx' && m.dir !== 'rx') || !Number.isFinite(at) || at < 0) return;
+        this.em.emit('frame', { key: String(m.key), dir: m.dir, ...payload, at });
+        return;
+      }
       case 'leveler': this.em.emit('leveler', { key: String(m.key), state: m.state as LevelerState }); return;
       case 'proxy': this.em.emit('proxy', { key: String(m.key), state: m.state as ProxyState }); return;
       case 'external': this.em.emit('external', { key: String(m.key), change: m.change as ExternalChange }); return;

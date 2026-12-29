@@ -3,9 +3,9 @@
 // from a static web host), and offers the same operations as the bridge.
 
 import {
-  callSession, DeviceProxy, DeviceSession, describeSource, Leveler, probeIds, restoreLevelerSettings, restoreLevelerTotals, sourceKey, validateAction, validateProbeMax, VirtualDsp,
+  callSession, DeviceProxy, DeviceSession, describeSource, Leveler, parseSessionFramePayload, probeIds, restoreLevelerSettings, restoreLevelerTotals, sourceKey, validateAction, validateProbeMax, VirtualDsp,
   type Action, type DeviceInfo, type DeviceState, type FoundModule, type LevelerSettings, type LevelerState, type LevelerTotals, type ProxyHost, type ProxyOp,
-  type ProxyReference, type ProxyState, type Role, type SessionSnapshot, type SourceSpec, type Transport,
+  type ProxyReference, type ProxyState, type Role, type SessionFrameEvent, type SessionSnapshot, type SourceSpec, type Transport,
 } from '@dsp-studio/protocol';
 import { Emitter, APP_VERSION, type Backend, type BackendEvents, type BackendStatus, type LevelerOp, type LibraryApi, type LibraryDraft, type LibraryEntry, type LibrarySummary, type PortsInfo } from './types.ts';
 import { DSP_HID_FILTER, grantedHidDevices, hasWebHid, hasWebSerial, serialPortName, webHidTransport, webSerialTransport } from './webtransports.ts';
@@ -192,8 +192,10 @@ export class LocalBackend implements Backend {
         const m = v as { db: number[]; status: number };
         this.em.emit('meters', { key, db: m.db.map((x) => Math.round(x * 10) / 10), status: m.status });
       } else if (ev === 'frame' && this.subs.get(key)) {
-        const f = v as { dir: 'tx' | 'rx'; hex: string; t: number };
-        this.em.emit('frame', { key, dir: f.dir, hex: f.hex, at: f.t });
+        const f = v as SessionFrameEvent;
+        const payload = parseSessionFramePayload(f);
+        if (!payload || (f.dir !== 'tx' && f.dir !== 'rx') || !Number.isFinite(f.t) || f.t < 0) return;
+        this.em.emit('frame', { key, dir: f.dir, ...payload, at: f.t });
       }
     };
   }

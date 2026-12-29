@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { cmd } from '../src/commands.ts';
 import { defaultConfig, serializeConfig } from '../src/config.ts';
 import { masksFromLeaders } from '../src/links.ts';
-import { DeviceSession } from '../src/session.ts';
+import { DeviceSession, parseSessionFramePayload, SESSION_FRAME_FORMAT, type SessionFrameEvent } from '../src/session.ts';
 import { VirtualDsp } from '../src/sim.ts';
 
 const setup = async (model: 'dsp206' | 'dsp408' = 'dsp206', opts: { deviceId?: number; simId?: number } = {}) => {
@@ -12,6 +12,27 @@ const setup = async (model: 'dsp206' | 'dsp408' = 'dsp206', opts: { deviceId?: n
 };
 
 describe('DeviceSession against the virtual DSP', () => {
+  it('publishes an explicit command-data diagnostic contract and rejects ambiguous records', async () => {
+    const { s } = await setup('dsp206');
+    const events: SessionFrameEvent[] = [];
+    s.on('frame', (frame) => events.push(frame));
+    await s.connect();
+    s.stopMeters();
+    expect(events.length).toBeGreaterThan(10);
+    expect(events.every((frame) => frame.format === SESSION_FRAME_FORMAT)).toBe(true);
+    expect(events.every((frame) => parseSessionFramePayload(frame)?.cmd === frame.cmd)).toBe(true);
+    expect(events.every((frame) => Number.parseInt(frame.hex.slice(0, 2), 16) === frame.cmd)).toBe(true);
+    expect(parseSessionFramePayload({ format: SESSION_FRAME_FORMAT, cmd: 0x40, hex: '40 01 02' })).toEqual({
+      format: SESSION_FRAME_FORMAT, cmd: 0x40, hex: '40 01 02',
+    });
+    expect(parseSessionFramePayload({ format: SESSION_FRAME_FORMAT, cmd: 0x40, hex: '' })).toBeNull();
+    expect(parseSessionFramePayload({ format: SESSION_FRAME_FORMAT, cmd: 0x40, hex: '40 0' })).toBeNull();
+    expect(parseSessionFramePayload({ format: SESSION_FRAME_FORMAT, cmd: 0x40, hex: '10 02 01 00 01 40 10 03 41' })).toBeNull();
+    expect(parseSessionFramePayload({ format: SESSION_FRAME_FORMAT, cmd: 0x10, hex: '10 02 00 01 01 40 10 03 42' })).toBeNull();
+    expect(parseSessionFramePayload({ format: 'wire-v1', cmd: 0x40, hex: '40' })).toBeNull();
+    await s.close();
+  });
+
   it('connects, detects the model and downloads the configuration', async () => {
     for (const model of ['dsp206', 'dsp408'] as const) {
       const { sim, s } = await setup(model);

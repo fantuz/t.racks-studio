@@ -55,8 +55,8 @@ configuration and meters are visible, but no setting or system command is sent y
   `.unt` full backups compatible with the Windows editor, factory reset.
 - **Device**: channel links, channel copy, channel names, password lock, power-on limit (PTS),
   device ID and IP address, test generator (pink and white noise, 31 sine tones).
-- **Tools**: RS-232 command codes with a frame generator, console of the frames exchanged, message
-  log.
+- **Tools**: RS-232 command codes with a frame generator, a bounded/pauseable frame-audit console
+  with raw command/data export and meter-poll filtering, and a message log.
 
 **And more**
 

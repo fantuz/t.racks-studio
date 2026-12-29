@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { connect as netConnect, createServer as createNetServer, type AddressInfo } from 'node:net';
 import WebSocket from 'ws';
-import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState, type SourceSpec } from '@dsp-studio/protocol';
+import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, SESSION_FRAME_FORMAT, type ProxyState, type SourceSpec } from '@dsp-studio/protocol';
 import { Hub, type DeviceInfo } from '../src/hub.ts';
 import { Library } from '../src/library.ts';
 import { Levelers } from '../src/leveler.ts';
@@ -361,20 +361,34 @@ describe('bridge server (open access)', () => {
     }
   });
 
-  it('coalesces telemetry under backpressure without dropping reliable RPC replies', async () => {
+  it('coalesces replaceable telemetry but preserves ordered audit frames under backpressure', async () => {
     const c = new TestClient(url);
     try {
       await c.open();
       await c.req({ t: 'hello' });
       await c.req({ t: 'subscribe', key: KEY, debug: true });
-      const prefix = 'a'.repeat(600 * 1024);
-      hub.emit('frame', KEY, { dir: 'rx', hex: `${prefix}FIRST`, t: 1 });
-      hub.emit('frame', KEY, { dir: 'rx', hex: `${prefix}SECOND`, t: 2 });
-      const frame = await c.wait((m) => m.t === 'frame' && typeof m.hex === 'string' && m.hex.endsWith('SECOND'));
-      expect(frame.hex).not.toContain('FIRST');
+      const socket = (c.ws as unknown as { _socket: { pause(): void; resume(): void } })._socket;
+      socket.pause();
+      const dense = Array.from({ length: 160_000 }, () => -20);
+      hub.emit('meters', KEY, { db: dense, status: 1 });
+      hub.emit('meters', KEY, { db: dense, status: 2 });
+      // Synthetic large records cross the soft backpressure boundary. The earlier forbidden opcode
+      // is intentionally conspicuous: it must arrive before the later meter frame or the audit fails.
+      const padding = 'aa '.repeat(200 * 1024);
+      hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: 0x20, hex: `20 ${padding}01`, t: 1 });
+      hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: CMD.METERS, hex: `40 ${padding}02`, t: 2 });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      socket.resume();
+      const first = await c.wait((m) => m.t === 'frame' && m.cmd === 0x20);
+      const second = await c.wait((m) => m.t === 'frame' && m.cmd === CMD.METERS);
+      expect(first).toMatchObject({ cmd: 0x20, at: 1 });
+      expect(second).toMatchObject({ cmd: CMD.METERS, at: 2 });
+      expect(c.msgs.indexOf(first)).toBeLessThan(c.msgs.indexOf(second));
+      await expect(c.wait((m) => m.t === 'meters' && m.status === 2)).resolves.toMatchObject({ status: 2 });
+      expect(c.msgs.some((m) => m.t === 'meters' && m.status === 1)).toBe(false);
       expect(await c.req({ t: 'devices' })).toMatchObject({ ok: true });
     } finally { c.close(); }
-  });
+  }, 15_000);
 
   it('terminates a slow consumer rather than silently dropping large RPC results', async () => {
     const c = new TestClient(url);
@@ -556,12 +570,14 @@ describe('bridge server (PIN roles)', () => {
     await expect(o.wait((m) => m.t === 'proxy')).resolves.toMatchObject({ key: PUBLIC_KEY, state: { reference: null } });
     hub.emit('external', KEY, { changes: 1 });
     await expect(v.wait((m) => m.t === 'external')).resolves.toMatchObject({ key: PUBLIC_KEY });
-    hub.emit('frame', KEY, { dir: 'rx', hex: 'aa', t: 1 });
-    await expect(a.wait((m) => m.t === 'frame' && m.hex === 'aa')).resolves.toMatchObject({ key: PUBLIC_KEY, hex: 'aa' });
+    hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: 0xaa, hex: 'aa', t: 1 });
+    await expect(a.wait((m) => m.t === 'frame' && m.hex === 'aa')).resolves.toMatchObject({
+      key: PUBLIC_KEY, dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: 0xaa, hex: 'aa', at: 1,
+    });
     expect((await a.req({ t: 'hello' })).value).toMatchObject({ role: 'viewer' });
     await expect(a.wait(redacted)).resolves.toMatchObject({ t: 'snapshot' });
     expect(await a.req({ t: 'subscribe', key: KEY })).toMatchObject({ ok: false, error: 'appareil inconnu' });
-    hub.emit('frame', KEY, { dir: 'rx', hex: 'bb', t: 2 });
+    hub.emit('frame', KEY, { dir: 'rx', format: SESSION_FRAME_FORMAT, cmd: 0xbb, hex: 'bb', t: 2 });
     await expect(a.wait((m) => m.t === 'frame' && m.hex === 'bb', 100)).rejects.toThrow('timeout');
     expect((await a.req({ t: 'hello', pin: '4321' })).value).toMatchObject({ role: 'admin' });
     expect(await a.req({ t: 'action', key: KEY, action: { t: 'phase', ch: 4, inv: true } })).toMatchObject({ ok: true });

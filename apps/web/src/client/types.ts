@@ -2,7 +2,7 @@
 // phone / tablet / computer on the network) or the browser itself (WebHID, Web Serial, demo).
 // Both expose exactly the same operations and events.
 
-import type { Action, DeviceInfo, ExternalChange, FoundModule, LevelerState, ModelId, ProxyOp, ProxyState, Role, SessionSnapshot, SourceSpec } from '@dsp-studio/protocol';
+import type { Action, DeviceInfo, ExternalChange, FoundModule, LevelerState, ModelId, ProxyOp, ProxyState, Role, SessionFramePayload, SessionSnapshot, SourceSpec } from '@dsp-studio/protocol';
 
 export type BackendStatus = 'connecting' | 'online' | 'offline';
 
@@ -12,7 +12,7 @@ export interface BackendEvents {
   snapshot: { key: string; snap: SessionSnapshot };
   action: { key: string; action: Action; origin: number; seq: number };
   meters: { key: string; db: number[]; status: number };
-  frame: { key: string; dir: 'tx' | 'rx'; hex: string; at: number };
+  frame: SessionFramePayload & { key: string; dir: 'tx' | 'rx'; at: number };
   leveler: { key: string; state: LevelerState };
   /** proxy mode of a device (see packages/protocol/src/proxy.ts) */
   proxy: { key: string; state: ProxyState };
