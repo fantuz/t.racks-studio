@@ -320,6 +320,26 @@ describe('bridge server (open access)', () => {
     expect(admission.allow('192.0.2.1', 61_004)).toBe(true); // rate window expires
   });
 
+  it('keeps denied handshake bursts and fresh-source floods in fixed retained space', () => {
+    const limits = {
+      ...WS_RESOURCE_LIMITS, totalConnections: 100, connectionsPerIp: 100,
+      handshakesPerMinute: 3, handshakeSourceStates: 8,
+    };
+    const admission = new WebSocketAdmission(limits);
+    let allowed = 0;
+    for (let i = 0; i < 10_000; i++) if (admission.allow('192.0.2.10', 1_000)) allowed++;
+    expect(allowed).toBe(3);
+    expect(admission.retainedHandshakeState()).toEqual({ sources: 1, maximumCount: 3 });
+
+    for (let i = 0; i < 2_000; i++) expect(admission.allow(`198.51.${Math.floor(i / 256)}.${i % 256}`, 2_000)).toBe(true);
+    expect(admission.retainedHandshakeState()).toEqual({ sources: 8, maximumCount: 1 });
+    expect(admission.allow('198.51.7.207', 2_001)).toBe(true);
+    expect(admission.allow('198.51.7.207', 2_002)).toBe(true);
+    expect(admission.allow('198.51.7.207', 2_003)).toBe(false);
+    expect(admission.retainedHandshakeState()).toEqual({ sources: 8, maximumCount: 3 });
+    expect(admission.allow('198.51.7.207', 62_004)).toBe(true);
+  });
+
   it('enforces the per-address live-connection limit and releases a closed slot', async () => {
     const peers: TestClient[] = [];
     try {

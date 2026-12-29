@@ -215,7 +215,8 @@ WebSocket admission is limited globally, per source address and by handshake rat
 has bounded queued-message and byte budgets. Disconnecting cancels an active device-ID probe and
 closes its transport. Under outbound pressure, only telemetry is coalesced; an RPC result that can
 no longer be delivered terminates the connection so the caller observes failure rather than a
-silently missing reply. Probe counts are strict integers from 1 through 250 and have an overall
+silently missing reply. Handshake rate state uses one fixed counter per address in a strictly capped
+LRU map, so rejected bursts and fresh-source floods cannot grow retained memory. Probe counts are strict integers from 1 through 250 and have an overall
 deadline on both bridge and browser transports.
 
 The bridge replaces each supplied access code with a separately salted, per-start scrypt derivation

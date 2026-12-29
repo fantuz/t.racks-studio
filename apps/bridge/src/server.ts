@@ -33,6 +33,7 @@ export interface WebSocketResourceLimits {
   totalConnections: number;
   connectionsPerIp: number;
   handshakesPerMinute: number;
+  handshakeSourceStates: number;
 }
 export const WS_RESOURCE_LIMITS: Readonly<WebSocketResourceLimits> = Object.freeze({
   maxPayloadBytes: 4 * 1024 * 1024,
@@ -43,11 +44,12 @@ export const WS_RESOURCE_LIMITS: Readonly<WebSocketResourceLimits> = Object.free
   totalConnections: 128,
   connectionsPerIp: 16,
   handshakesPerMinute: 120,
+  handshakeSourceStates: 1_024,
 });
 
 /** Small state machine shared by the live handshake and deterministic resource-limit tests. */
 export class WebSocketAdmission {
-  private readonly attempts = new Map<string, number[]>();
+  private readonly attempts = new Map<string, { startedAt: number; count: number }>();
   private readonly live = new Map<string, number>();
   private total = 0;
   private readonly limits: Readonly<WebSocketResourceLimits>;
@@ -55,18 +57,37 @@ export class WebSocketAdmission {
   constructor(limits = WS_RESOURCE_LIMITS) { this.limits = limits; }
 
   allow(ip: string, now = Date.now()): boolean {
-    if (this.attempts.size >= 1_024) {
-      for (const [address, values] of this.attempts) {
-        const fresh = values.filter((at) => now - at < 60_000);
-        if (fresh.length) this.attempts.set(address, fresh); else this.attempts.delete(address);
+    let window = this.attempts.get(ip);
+    if (!window) {
+      const sourceLimit = Math.max(1, Math.floor(this.limits.handshakeSourceStates));
+      if (this.attempts.size >= sourceLimit) {
+        // Map iteration order is least-recently-used first because every hit is
+        // moved to the end below. One fixed-size entry is evicted in O(1).
+        const oldest = this.attempts.keys().next().value as string | undefined;
+        if (oldest !== undefined) this.attempts.delete(oldest);
+      }
+      window = { startedAt: now, count: 0 };
+    } else {
+      this.attempts.delete(ip);
+      if (now < window.startedAt || now - window.startedAt >= 60_000) {
+        window = { startedAt: now, count: 0 };
       }
     }
-    const recent = (this.attempts.get(ip) ?? []).filter((at) => now - at < 60_000);
-    recent.push(now);
-    this.attempts.set(ip, recent);
-    return recent.length <= this.limits.handshakesPerMinute
+    const rateLimit = Math.max(1, Math.floor(this.limits.handshakesPerMinute));
+    const admittedByRate = window.count < rateLimit;
+    // Denied bursts saturate one integer; they never append timestamps.
+    if (admittedByRate) window.count++;
+    this.attempts.set(ip, window);
+    return admittedByRate
       && this.total < this.limits.totalConnections
       && (this.live.get(ip) ?? 0) < this.limits.connectionsPerIp;
+  }
+
+  /** Non-sensitive retained-state counts for deterministic resource-bound tests. */
+  retainedHandshakeState(): { sources: number; maximumCount: number } {
+    let maximumCount = 0;
+    for (const state of this.attempts.values()) maximumCount = Math.max(maximumCount, state.count);
+    return { sources: this.attempts.size, maximumCount };
   }
 
   opened(ip: string): void {

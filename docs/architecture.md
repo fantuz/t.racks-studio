@@ -173,6 +173,8 @@ Sécurité :
   a des plafonds de messages et d’octets en attente. Sa fermeture annule les sondages en cours et
   ferme leur transport ; sous pression, seuls les vumètres, instantanés et trames de diagnostic sont
   regroupés, tandis qu’une réponse RPC qui ne peut plus être livrée ferme explicitement la connexion ;
+  le débit d’ouverture emploie un compteur fixe par adresse et un cache LRU strictement borné, donc
+  ni les refus répétés ni un flot de nouvelles adresses ne font croître la mémoire conservée ;
 - la démo publique en conteneur est la seule exception d’écoute générique : Host et Origin doivent
   y être identiques, et le bac à sable masque puis refuse tout ancien appareil LAN physique, USB ou
   série ; seuls les émulateurs sur l’adresse de bouclage et les DSP synthétiques restent accessibles ;
