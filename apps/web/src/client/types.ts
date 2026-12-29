@@ -56,6 +56,8 @@ export interface Backend {
   readonly clientId: number;
   readonly role: Role;
   readonly pinRequired: boolean;
+  /** server-wide immutable mode, independently of role and device capability */
+  readonly readOnly: boolean;
   /** a demo instance open to anyone: emulated DSPs only, shared by every visitor (bridge --sandbox) */
   readonly sandbox: boolean;
   readonly version: string;

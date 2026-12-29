@@ -7,7 +7,7 @@ import {
   configFromRecord, EEPROM_READ_LIMIT, presetRecordAddress, recordOfConfig, sameStoredSettings, storedConfigBytes,
 } from '../src/eeprom.ts';
 import type { NativeUnitFile } from '../src/files.ts';
-import { DeviceProxy, type ProxyHost } from '../src/proxy.ts';
+import { DeviceProxy, PROXY_WATCH_MS, type ProxyHost } from '../src/proxy.ts';
 import { DeviceSession, type ExternalChange, type FoundState, type SessionOptions } from '../src/session.ts';
 import { VirtualDsp } from '../src/sim.ts';
 import { countChanges } from '../src/state.ts';
@@ -229,6 +229,33 @@ describe('scan: everything the device holds, the sound untouched', () => {
     expect(saved).toHaveLength(1);
     expect(saved[0].presets[2]?.name).toBe('Trois');
     expect(saved[0].presets.filter(Boolean).map((p) => p!.slot)).toEqual([1, 2, 3, 7]);
+    await s.close();
+  });
+
+  it('suspends autonomous proxy scans and saves without changing the remembered mode', async () => {
+    const sim = installed();
+    const s = open(sim);
+    const saved: NativeUnitFile[] = [];
+    const host: ProxyHost = {
+      save: async (e) => { saved.push(e.data); return { id: `ref${saved.length}`, name: e.name, savedAt: '' }; },
+      load: async (id) => saved[Number(id.slice(3)) - 1],
+      persist: () => {},
+    };
+    const proxy = new DeviceProxy({ on: true, host, label: () => 'Salle' });
+    proxy.setSuspended(true);
+    const found = nextFound(s);
+    proxy.attach(s);
+    await s.connect();
+    await found;
+    expect(proxy.on).toBe(true);
+    expect(proxy.isSuspended).toBe(true);
+    expect(s.watchMs).toBe(0);
+    expect(saved).toEqual([]);
+
+    proxy.setSuspended(false);
+    expect(s.watchMs).toBe(PROXY_WATCH_MS);
+    expect(proxy.isSuspended).toBe(false);
+    expect(saved).toEqual([]); // resuming does not replay a stale found event
     await s.close();
   });
 });

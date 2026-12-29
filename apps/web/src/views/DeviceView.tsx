@@ -391,6 +391,7 @@ function LockCard({ mirror, disabled }: { mirror: DeviceMirror; disabled: boolea
 export function UnlockCard(): React.JSX.Element {
   const { mirror, snap } = useDevice();
   const role = useApp((s) => s.role);
+  const bridgeReadOnly = useApp((s) => s.readOnly);
   const [pw, setPw] = useState('');
   if (!mirror || !snap) return <></>;
   const lock = snap.lock;
@@ -406,13 +407,13 @@ export function UnlockCard(): React.JSX.Element {
         {role !== 'admin' ? <Note>{t('Seul un administrateur peut déverrouiller l’appareil.')}</Note> : (
           <form className="form" onSubmit={(e) => { e.preventDefault(); if (pw) void unlock(); }}>
             <Field label={t('Mot de passe')} hint={pwHint()}>
-              <TextInput type="password" value={pw} onChange={(v) => setPw(deviceText(v, 4))} maxLength={4} autoFocus label={t('Mot de passe')} />
+              <TextInput type="password" value={pw} onChange={(v) => setPw(deviceText(v, 4))} maxLength={4} autoFocus disabled={bridgeReadOnly} label={t('Mot de passe')} />
             </Field>
-            <div className="row end"><Button type="submit" kind="primary" icon="unlock" disabled={!pw}>{t('Déverrouiller')}</Button></div>
+            <div className="row end"><Button type="submit" kind="primary" icon="unlock" disabled={bridgeReadOnly || !pw}>{t('Déverrouiller')}</Button></div>
           </form>
         )}
       </Card>
-      {lock?.ptsOn && <PtsPasswordCard mirror={mirror} lock={lock} disabled={role !== 'admin'} />}
+      {lock?.ptsOn && <PtsPasswordCard mirror={mirror} lock={lock} disabled={bridgeReadOnly || role !== 'admin'} />}
     </div>
   );
 }

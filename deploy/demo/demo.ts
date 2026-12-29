@@ -29,7 +29,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -56,12 +56,17 @@ export interface DemoConfig {
 }
 
 const log = (msg: string): void => console.log(`[demo] ${msg}`);
-const SECRET_ENV = ['DSP_STUDIO_PIN', 'DSP_STUDIO_OPERATOR_PIN', PUBLIC_SANDBOX_ENV] as const;
+const CHILD_ENV_ALLOW = [
+  'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC',
+  'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+  'APPDATA', 'LOCALAPPDATA', 'LANG', 'LC_ALL', 'LC_MESSAGES', 'TZ',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR',
+] as const;
 
 /** Environment inherited by firmware tools: never bridge credentials or public-demo capabilities. */
 export function sanitizedChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const out = { ...env };
-  for (const key of SECRET_ENV) delete out[key];
+  const out: NodeJS.ProcessEnv = {};
+  for (const key of CHILD_ENV_ALLOW) if (env[key] !== undefined) out[key] = env[key];
   return out;
 }
 
@@ -71,9 +76,31 @@ export function createPublicSandboxGrant(data: string): { token: string; marker:
   const marker = join(exact, PUBLIC_SANDBOX_MARKER);
   const token = randomBytes(32).toString('base64url');
   const tokenHash = createHash('sha256').update(token).digest('hex');
-  rmSync(marker, { force: true });
+  const before = lstatSync(exact);
+  if (!before.isDirectory() || before.isSymbolicLink() || realpathSync(exact) !== exact) {
+    throw new Error('public demo data directory must be a canonical private directory');
+  }
+  if (typeof process.getuid === 'function' && before.uid !== process.getuid()) throw new Error('public demo data directory has the wrong owner');
   chmodSync(exact, 0o700);
+  const st = lstatSync(exact);
+  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) throw new Error('public demo data directory is not private');
+  try {
+    const old = lstatSync(marker);
+    const wrongOwner = typeof process.getuid === 'function' && old.uid !== process.getuid();
+    if (!old.isFile() || old.isSymbolicLink() || old.nlink !== 1 || wrongOwner || (process.platform !== 'win32' && (old.mode & 0o077) !== 0)) {
+      throw new Error('existing public demo marker is not a private regular file');
+    }
+    rmSync(marker);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   writeFileSync(marker, JSON.stringify({ version: 1, data: exact, tokenHash }), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  const created = lstatSync(marker);
+  const wrongOwner = typeof process.getuid === 'function' && created.uid !== process.getuid();
+  if (!created.isFile() || created.isSymbolicLink() || created.nlink !== 1 || wrongOwner || (process.platform !== 'win32' && (created.mode & 0o077) !== 0)) {
+    rmSync(marker, { force: true });
+    throw new Error('public demo marker was not created as a private regular file');
+  }
   return { token, marker };
 }
 

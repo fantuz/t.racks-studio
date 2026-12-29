@@ -29,6 +29,7 @@ function entryToFile(e: LibraryEntry): OpenedFile {
 export function LibraryView(): React.JSX.Element {
   const backend = useApp((s) => s.backend);
   const role = useApp((s) => s.role);
+  const readOnly = useApp((s) => s.readOnly);
   const { mirror, config } = useDevice();
   const canEdit = useCanEdit();
   const [list, setList] = useState<LibrarySummary[] | null>(null);
@@ -46,7 +47,7 @@ export function LibraryView(): React.JSX.Element {
   }, [lib, rev]);
   if (!lib) return <></>;
   const reload = (): void => setRev((x) => x + 1);
-  const admin = role === 'admin';
+  const admin = role === 'admin' && !readOnly;
   const model = config?.model ?? mirror?.snap?.model ?? null;
   const needle = q.trim().toLowerCase();
   const shown = (list ?? [])

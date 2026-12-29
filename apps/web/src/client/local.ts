@@ -54,7 +54,14 @@ class LocalLibrary implements LibraryApi {
 
 type Opener = () => Promise<{ transport: Transport; sim?: VirtualDsp }>;
 /** What the browser remembers of a device. */
-interface SavedDevice { spec: SourceSpec; label?: string; proxy?: boolean; reference?: ProxyReference | null }
+interface SavedDevice { spec: SourceSpec; publicId?: string; label?: string; proxy?: boolean; reference?: ProxyReference | null }
+const PUBLIC_ID = /^device_[A-Za-z0-9_-]{22}$/;
+const newPublicId = (): string => {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return `device_${btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+};
 
 class LocalDevice {
   readonly key: string;
@@ -71,9 +78,9 @@ class LocalDevice {
   private stopped = true;
   private opening = false;
 
-  constructor(spec: SourceSpec, opener: Opener, onChange: () => void, forward: LocalDevice['forward'], label: string | undefined, host: ProxyHost, saved: Partial<SavedDevice> = {}) {
+  constructor(key: string, spec: SourceSpec, opener: Opener, onChange: () => void, forward: LocalDevice['forward'], label: string | undefined, host: ProxyHost, saved: Partial<SavedDevice> = {}) {
     this.spec = spec;
-    this.key = sourceKey(spec);
+    this.key = key;
     this.label = label ?? describeSource(spec);
     this.opener = opener;
     this.onChange = onChange;
@@ -133,6 +140,7 @@ export class LocalBackend implements Backend {
   readonly clientId = 1;
   readonly role: Role = 'admin';
   readonly pinRequired = false;
+  readonly readOnly = false;
   readonly sandbox = false;
   readonly urls: string[] = [];
   readonly version = APP_VERSION;
@@ -140,6 +148,8 @@ export class LocalBackend implements Backend {
   readonly library = new LocalLibrary();
   readonly features = { discover: false, ports: false, probe: false, webhid: hasWebHid(), webserial: hasWebSerial(), demo: true };
   private map = new Map<string, LocalDevice>();
+  /** transport-derived keys never leave this backend or preferences */
+  private sources = new Map<string, string>();
   private hid = new Map<string, HIDDevice>();
   private serial = new Map<string, SerialPort>();
   private subs = new Map<string, boolean>();
@@ -190,7 +200,7 @@ export class LocalBackend implements Backend {
 
   private persist(): void {
     const saved: SavedDevice[] = [...this.map.values()].map((d) => ({
-      spec: d.spec, label: d.label, ...(d.proxy.on ? { proxy: true } : {}), ...(d.proxy.reference ? { reference: d.proxy.reference } : {}),
+      spec: d.spec, publicId: d.key, label: d.label, ...(d.proxy.on ? { proxy: true } : {}), ...(d.proxy.reference ? { reference: d.proxy.reference } : {}),
     }));
     try { localStorage.setItem(SAVED_KEY, JSON.stringify(saved)); } catch { /* private mode */ }
   }
@@ -204,13 +214,21 @@ export class LocalBackend implements Backend {
 
   /** Adds a device (or returns the known one), connecting it unless `connect` is false. */
   private create(spec: SourceSpec, opener: Opener, label?: string, connect = true, saved: Partial<SavedDevice> = {}): LocalDevice {
-    const key = sourceKey(spec);
-    const existing = this.map.get(key);
-    if (existing) { if (connect) void existing.start(); return existing; }
-    const d = new LocalDevice(spec, opener, this.changed, this.forwarder(key), label, this.proxyHost, saved);
+    const transportKey = sourceKey(spec);
+    const existing = this.sources.get(transportKey);
+    const known = existing ? this.map.get(existing) : undefined;
+    if (known) { if (connect) void known.start(); return known; }
+    let key = PUBLIC_ID.test(saved.publicId ?? '') ? saved.publicId! : newPublicId();
+    while (this.map.has(key)) key = newPublicId();
+    if (this.levelerSaved[transportKey] && !this.levelerSaved[key]) {
+      this.levelerSaved[key] = this.levelerSaved[transportKey];
+      delete this.levelerSaved[transportKey];
+    }
+    const d = new LocalDevice(key, spec, opener, this.changed, this.forwarder(key), label, this.proxyHost, saved);
     d.proxy.onState((state) => { if (this.subs.has(key)) this.em.emit('proxy', { key, state: clone(state) }); });
     d.proxy.onExternal((change) => { if (this.subs.has(key)) this.em.emit('external', { key, change: clone(change) }); });
     this.map.set(key, d);
+    this.sources.set(transportKey, key);
     this.levelers.set(key, this.newLeveler(key));
     this.changed();
     if (connect) void d.start();
@@ -268,14 +286,16 @@ export class LocalBackend implements Backend {
 
   private addHid(dev: HIDDevice, deviceId?: number, label?: string, connect = true, saved?: Partial<SavedDevice>): LocalDevice {
     const spec: SourceSpec = { kind: 'webhid', name: dev.productName || 'DSP', deviceId };
-    this.hid.set(sourceKey(spec), dev);
-    return this.create(spec, async () => ({ transport: await webHidTransport(dev) }), label, connect, saved);
+    const d = this.create(spec, async () => ({ transport: await webHidTransport(dev) }), label, connect, saved);
+    this.hid.set(d.key, dev);
+    return d;
   }
 
   private addSerial(port: SerialPort, baud = 115200, deviceId?: number, label?: string, connect = true, saved?: Partial<SavedDevice>): LocalDevice {
     const spec: SourceSpec = { kind: 'webserial', name: serialPortName(port), baud, deviceId };
-    this.serial.set(sourceKey(spec), port);
-    return this.create(spec, async () => ({ transport: await webSerialTransport(port, baud) }), label, connect, saved);
+    const d = this.create(spec, async () => ({ transport: await webSerialTransport(port, baud) }), label, connect, saved);
+    this.serial.set(d.key, port);
+    return d;
   }
 
   async requestUsb(deviceId?: number): Promise<DeviceInfo | null> {
@@ -362,6 +382,7 @@ export class LocalBackend implements Backend {
     const d = this.map.get(key);
     if (!d) return;
     this.map.delete(key);
+    this.sources.delete(sourceKey(d.spec));
     await d.stop();
     this.levelers.get(key)?.detach();
     this.levelers.delete(key);
@@ -388,7 +409,8 @@ export class LocalBackend implements Backend {
   async ports(): Promise<PortsInfo> { return { usb: null, serial: null }; }
   async probe(spec: SourceSpec, max = 16): Promise<{ id: number; version: string }[]> {
     // only for a granted USB / serial device that is not in use
-    const key = sourceKey(spec);
+    const key = this.sources.get(sourceKey(spec));
+    if (!key) return [];
     if (this.map.get(key)?.session) throw new Error(t('déconnectez d\'abord l\'appareil'));
     const dev = this.hid.get(key);
     const port = this.serial.get(key);

@@ -24,11 +24,14 @@ The demo runs the bridge in **sandbox** mode (`--sandbox`), made for an instance
   still requires its exact browser Host and Origin; stale physical LAN, USB or serial records are
   hidden and refused on every device path;
 - every bridge child gets a fresh 256-bit capability in its environment and consumes a private,
-  one-use marker bound to the newly recreated run directory before reading state or binding; an
+  one-use marker bound to the newly recreated run directory before reading state or binding; the
+  bridge atomically claims and deletes that marker before it grants authority, so concurrent starts
+  have exactly one winner; an
   ordinary `--sandbox` flag cannot enable a public listener;
 - *Search the network* lists the emulated DSPs without sending anything on the network; no USB or
   serial port is listed;
-- at most 8 devices in the list and 50 library entries.
+- at most 8 devices in the list and 50 library entries (100 MB total); concurrent saves share one
+  atomic quota boundary, including references created by proxy mode.
 
 There are no access codes by default: every visitor can change every setting of the demo DSPs, which
 is the point of a demo. Set `DSP_STUDIO_PIN` to keep the settings for yourself (visitors can then
@@ -36,8 +39,8 @@ only look), or `DSP_STUDIO_OPERATOR_PIN` for volumes, mutes and presets only.
 
 The container runs without privileges (user `node`, uid 1000), works with a read-only root file
 system, and writes only to `/data`. Administrator/operator secrets and the one-use capability are
-passed only to the bridge child; firmware downloaders and Python emulators receive a scrubbed
-environment.
+passed only to the bridge child; firmware downloaders and Python emulators receive a small
+cross-platform environment allowlist, not the parent process environment.
 
 **The firmware belongs to Thomann** and is not part of the image. At the first start the container
 downloads it in the background from Thomann’s website (`fast-images.static-thomann.de`, HTTPS) and
@@ -102,6 +105,11 @@ The interface keeps a WebSocket open on `/ws`. The proxy must pass it on (the `U
 and Origin to name exactly the same public endpoint. `--allow-origin` does not override this sandbox
 boundary. The bridge pings every screen every 30 seconds, so a proxy that closes quiet connections
 after a minute or more is fine.
+
+The public bridge may listen with HTTP behind the proxy: it accepts the browser's `https:` Origin
+only when that Origin and the preserved Host name the exact same public host and effective port. A
+bridge that terminates HTTPS itself accepts HTTPS Origins only. Foreign hosts, user information,
+paths, missing Origins and other schemes are rejected.
 
 **Caddy**, with its automatic HTTPS certificate:
 

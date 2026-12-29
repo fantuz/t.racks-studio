@@ -67,11 +67,14 @@ function ModeCard({ mirror, st }: { mirror: DeviceMirror; st: ProxyState | null 
   const role = useApp((s) => s.role);
   const mode = useApp((s) => s.mode);
   const sandbox = useApp((s) => s.sandbox);
+  const readOnly = useApp((s) => s.readOnly);
   const on = !!st?.on;
   const info = mirror.info;
   const live = info?.state === 'online' || info?.state === 'locked';
   return (
-    <Card className="px-mode" title={<><Icon name="relay" size={18} />{' '}{tm(info?.label ?? '')}</>} actions={on ? <Badge tone="accent">{t('proxy actif')}</Badge> : <Badge>{t('proxy inactif')}</Badge>}>
+    <Card className="px-mode" title={<><Icon name="relay" size={18} />{' '}{tm(info?.label ?? '')}</>} actions={readOnly && on
+      ? <Badge tone="muted">{t('proxy suspendu (lecture seule)')}</Badge>
+      : on ? <Badge tone="accent">{t('proxy actif')}</Badge> : <Badge>{t('proxy inactif')}</Badge>}>
       <ul className="px-list small">
         <li>{t('Lecture de tout ce que contient le DSP, les 20 presets compris, sans rien changer : le son continue.')}</li>
         <li>{t('Cet état trouvé est gardé dans la bibliothèque, pour y revenir.')}</li>
@@ -79,7 +82,7 @@ function ModeCard({ mirror, st }: { mirror: DeviceMirror; st: ProxyState | null 
         <li>{mode === 'local' ? t('Dans le navigateur, le relais dure tant que cette page reste ouverte.') : t('Reconnexion toute seule après une coupure ou un redémarrage du pont.')}</li>
       </ul>
       <div className="row wrap">
-        {role === 'admin' && (
+        {role === 'admin' && !readOnly && (
           <Button kind={on ? 'plain' : 'primary'} icon="relay" disabled={sandbox && !on} onClick={() => { void proxyRequest(mirror, 'set', !on); }}>
             {on ? t('Désactiver le mode proxy') : t('Activer le mode proxy')}
           </Button>
@@ -177,8 +180,9 @@ function restoreText(r: RestoreReport): string {
 
 function ReferenceCard({ mirror, st }: { mirror: DeviceMirror; st: ProxyState | null }): React.JSX.Element {
   const role = useApp((s) => s.role);
+  const readOnly = useApp((s) => s.readOnly);
   const ref = st?.reference ?? null;
-  const admin = role === 'admin';
+  const admin = role === 'admin' && !readOnly;
   const ready = !!st?.online && st.scan?.state !== 'reading';
   const restore = async (): Promise<void> => {
     if (!ref) return;

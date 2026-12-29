@@ -18,6 +18,7 @@ export function ConnectView(): React.JSX.Element {
   const backend = useApp((s) => s.backend);
   const mode = useApp((s) => s.mode);
   const role = useApp((s) => s.role);
+  const readOnly = useApp((s) => s.readOnly);
   return (
     <div className="page dense cx-page">
       <div className="page-head"><h1>{t('Connexion')}</h1></div>
@@ -25,7 +26,7 @@ export function ConnectView(): React.JSX.Element {
       <div className="cards cx-cards">
         <ModeCard />
         <DevicesCard />
-        {backend && role === 'admin' && (mode === 'bridge' ? <AddOnBridge backend={backend} /> : <AddInBrowser backend={backend} />)}
+        {backend && role === 'admin' && !readOnly && (mode === 'bridge' ? <AddOnBridge backend={backend} /> : <AddInBrowser backend={backend} />)}
       </div>
     </div>
   );
@@ -90,12 +91,13 @@ function DevicesCard(): React.JSX.Element {
   const devices = useApp((s) => s.devices);
   const current = useApp((s) => s.current);
   const role = useApp((s) => s.role);
+  const readOnly = useApp((s) => s.readOnly);
   const backend = useApp((s) => s.backend);
   return (
     <Card className="cx-dev" title={t('Appareils mémorisés')} subtitle={devices.length ? t('Les appareils déjà utilisés restent dans cette liste : connectez-vous à celui que vous voulez piloter. Plusieurs peuvent être connectés à la fois.') : undefined}>
       {devices.length === 0 && <p className="muted">{t('Aucun appareil pour l’instant.')}</p>}
       <div className="devs">
-        {devices.map((d) => backend && <DeviceRow key={d.key} d={d} current={d.key === current} admin={role === 'admin'} operate={role !== 'viewer'} backend={backend} />)}
+        {devices.map((d) => backend && <DeviceRow key={d.key} d={d} current={d.key === current} admin={role === 'admin' && !readOnly} operate={role !== 'viewer'} backend={backend} />)}
       </div>
     </Card>
   );

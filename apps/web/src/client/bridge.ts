@@ -24,6 +24,7 @@ export class BridgeBackend implements Backend {
   clientId = 0;
   role: Role = 'viewer';
   pinRequired = false;
+  readOnly = false;
   sandbox = false;
   version = '';
   status: BackendStatus = 'connecting';
@@ -51,8 +52,8 @@ export class BridgeBackend implements Backend {
       shared: true,
       list: () => req<LibrarySummary[]>({ t: 'library.list' }),
       get: (id) => req<LibraryEntry>({ t: 'library.get', id }),
-      save: (entry: LibraryDraft) => req<LibrarySummary>({ t: 'library.save', entry }),
-      remove: async (id) => { await req({ t: 'library.remove', id }); },
+      save: (entry: LibraryDraft) => { this.needWritable(); return req<LibrarySummary>({ t: 'library.save', entry }); },
+      remove: async (id) => { this.needWritable(); await req({ t: 'library.remove', id }); },
     };
   }
 
@@ -99,7 +100,7 @@ export class BridgeBackend implements Backend {
     this.clientId = Number(m.id);
     this.version = String(m.version ?? '');
     this.pinRequired = !!m.pinRequired;
-    type Hello = { role: Role; devices: DeviceInfo[]; sandbox?: boolean; urls?: string[] };
+    type Hello = { role: Role; devices: DeviceInfo[]; sandbox?: boolean; readOnly?: boolean; urls?: string[] };
     let h: Hello;
     try {
       h = await this.req<Hello>({ t: 'hello', pin: this.pin || undefined, name: this.name });
@@ -111,6 +112,7 @@ export class BridgeBackend implements Backend {
     this.role = h.role;
     this.devices = h.devices;
     this.sandbox = !!h.sandbox;
+    this.readOnly = h.readOnly === true;
     this.urls = Array.isArray(h.urls) ? h.urls.filter((u): u is string => typeof u === 'string') : [];
     this.retryMs = 800;
     this.em.emit('devices', this.devices);
@@ -153,10 +155,11 @@ export class BridgeBackend implements Backend {
   }
 
   async login(pin: string): Promise<Role> {
-    const h = await this.req<{ role: Role; devices: DeviceInfo[] }>({ t: 'hello', pin, name: this.name });
+    const h = await this.req<{ role: Role; devices: DeviceInfo[]; readOnly?: boolean }>({ t: 'hello', pin, name: this.name });
     this.pin = pin;
     this.role = h.role;
     this.devices = h.devices;
+    this.readOnly = h.readOnly === true;
     this.em.emit('devices', this.devices);
     this.em.emit('status', this.status);
     return h.role;
@@ -170,20 +173,27 @@ export class BridgeBackend implements Backend {
     this.subs.delete(key);
     void this.req({ t: 'unsubscribe', key }).catch(() => {});
   }
-  async action(key: string, a: Action, seq: number): Promise<void> { await this.req({ t: 'action', key, action: a, seq }); }
+  private needWritable(): void {
+    if (this.readOnly) throw new BridgeError(t('mode lecture seule : modification interdite'));
+  }
+
+  async action(key: string, a: Action, seq: number): Promise<void> { this.needWritable(); await this.req({ t: 'action', key, action: a, seq }); }
   call<T = unknown>(key: string, method: string, args: unknown[] = []): Promise<T> {
+    if (!new Set(['sync', 'readConfig', 'refreshLock', 'readSystem']).has(method)) this.needWritable();
     return this.req<T>({ t: 'call', key, method, args }, 240000);
   }
   leveler<T = unknown>(key: string, op: LevelerOp, value?: unknown): Promise<T> {
+    if (op !== 'state' && op !== 'history') this.needWritable();
     return this.req<T>({ t: 'leveler', key, op, value }, op === 'check' ? 30000 : 20000);
   }
   proxy<T = ProxyState>(key: string, op: ProxyOp, value?: unknown): Promise<T> {
+    if (op !== 'state' && op !== 'rescan') this.needWritable();
     // going back rewrites presets: minutes on a slow link
     return this.req<T>({ t: 'proxy', key, op, value }, op === 'state' || op === 'set' ? 20000 : 240000);
   }
-  addDevice(spec: SourceSpec, label?: string, opts: { proxy?: boolean } = {}): Promise<DeviceInfo> { return this.req({ t: 'add', spec, label, proxy: opts.proxy === true }); }
-  async removeDevice(key: string): Promise<void> { await this.req({ t: 'remove', key }); }
-  async renameDevice(key: string, label: string): Promise<void> { await this.req({ t: 'rename', key, label }); }
+  addDevice(spec: SourceSpec, label?: string, opts: { proxy?: boolean } = {}): Promise<DeviceInfo> { this.needWritable(); return this.req({ t: 'add', spec, label, proxy: opts.proxy === true }); }
+  async removeDevice(key: string): Promise<void> { this.needWritable(); await this.req({ t: 'remove', key }); }
+  async renameDevice(key: string, label: string): Promise<void> { this.needWritable(); await this.req({ t: 'rename', key, label }); }
   async connectDevice(key: string): Promise<void> { await this.req({ t: 'connect', key }); }
   async disconnectDevice(key: string): Promise<void> { await this.req({ t: 'disconnect', key }); }
   discover(sweep: boolean): Promise<FoundModule[]> { return this.req({ t: 'discover', sweep }, sweep ? 60000 : 10000); }

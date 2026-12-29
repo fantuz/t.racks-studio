@@ -59,13 +59,14 @@ export class Levelers extends EventEmitter {
     await this.readHistories();
     this.hub.on('devices', () => this.sync());
     this.sync();
-    if (this.historyDir) {
+    if (this.historyDir && !this.readOnly) {
       this.historyTimer = setInterval(() => { void this.writeHistories(); }, HISTORY_WRITE_MS);
       this.historyTimer.unref?.();
     }
   }
 
   find(key: string): Leveler | undefined { return this.map.get(key); }
+  get isReadOnly(): boolean { return this.readOnly; }
 
   /** Stops autonomous device and history writes without changing the saved leveler settings. */
   setReadOnly(on: boolean): void {
@@ -120,7 +121,7 @@ export class Levelers extends EventEmitter {
 
   private remember(key: string, settings: LevelerSettings, base: number[] | null, totals: LevelerTotals): void {
     this.remembered[key] = { settings, base, totals };
-    this.schedule();
+    if (!this.readOnly) this.schedule();
   }
 
   private schedule(): void {
@@ -130,7 +131,7 @@ export class Levelers extends EventEmitter {
 
   private write(): Promise<void> {
     const file = this.file;
-    if (!file) return Promise.resolve();
+    if (!file || this.readOnly) return Promise.resolve();
     const text = JSON.stringify({ devices: this.remembered }, null, 1);
     this.writing = this.writing.then(async () => {
       try {
@@ -169,7 +170,7 @@ export class Levelers extends EventEmitter {
   /** Adds the new history points of every device to its file (the whole file again when it got long). */
   private writeHistories(): Promise<void> {
     const dir = this.historyDir;
-    if (!dir) return Promise.resolve();
+    if (!dir || this.readOnly) return Promise.resolve();
     const jobs: { file: string; text: string; whole: boolean }[] = [];
     for (const [key, lv] of this.map) {
       const w = this.written.get(key) ?? { t: 0, lines: 0 };
@@ -197,13 +198,14 @@ export class Levelers extends EventEmitter {
     this.written.delete(key);
     this.loaded.delete(key);
     const dir = this.historyDir;
-    if (!dir) return;
+    if (!dir || this.readOnly) return;
     const file = join(dir, historyName(key));
     this.writing = this.writing.then(() => rm(file, { force: true })).catch(() => {});
   }
 
   /** Writes what is pending (at shutdown). */
   async flush(): Promise<void> {
+    if (this.readOnly) return;
     for (const lv of this.map.values()) lv.flush();
     if (this.timer) { clearTimeout(this.timer); this.timer = null; await this.write(); }
     await this.writeHistories();

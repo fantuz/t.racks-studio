@@ -8,6 +8,7 @@ import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { extname, join, normalize, resolve, sep } from 'node:path';
+import { createSecureContext } from 'node:tls';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { t } from '@dsp-studio/i18n';
 import {
@@ -131,15 +132,14 @@ export function originAllowed(
   allowMissing = false,
 ): boolean {
   if (!origin) return allowMissing;
-  let u: URL;
-  try { u = new URL(origin); } catch { return false; }
-  if (!/^https?:$/.test(u.protocol) || u.origin !== origin || u.username || u.password) return false;
+  const u = exactHttpOrigin(origin);
+  if (!u) return false;
   return ownOrigins.includes(u.origin) || allowed.includes(u.origin);
 }
 
 /** The handshake Host must name the exact configured listener, independently of Origin. */
 export function hostAllowed(host: string | undefined, expected: readonly string[]): boolean {
-  if (!host || host.trim() !== host || /[\s,@/\\]/.test(host)) return false;
+  if (!host || host.trim() !== host || /[\s,@/\\?#]/.test(host)) return false;
   return expected.some((candidate) => candidate.toLowerCase() === host.toLowerCase());
 }
 
@@ -147,17 +147,50 @@ export function hostAllowed(host: string | undefined, expected: readonly string[
 export function sameOriginHost(
   host: string | undefined,
   origin: string | undefined,
-  protocol?: 'http:' | 'https:',
+  backendProtocol: 'http:' | 'https:',
 ): boolean {
-  if (!origin) return false;
+  if (!origin || !host || !hostAllowed(host, [host])) return false;
   const parsed = exactHttpOrigin(origin);
-  return !!parsed && (!protocol || parsed.protocol === protocol) && hostAllowed(host, [parsed.host]);
+  if (!parsed) return false;
+  // An HTTPS listener must never be downgraded. A public HTTP listener may be
+  // reached directly or behind the documented same-host TLS terminator.
+  if (backendProtocol === 'https:' && parsed.protocol !== 'https:') return false;
+  if (backendProtocol === 'http:' && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  try {
+    const authority = new URL(`${parsed.protocol}//${host}`);
+    return authority.hostname.toLowerCase() === parsed.hostname.toLowerCase()
+      && effectivePort(authority) === effectivePort(parsed);
+  } catch { return false; }
 }
+
+/**
+ * Keep the Node request-listener boundary synchronous while containing every
+ * asynchronous handler failure. Exported so the failure and already-ended
+ * response branches can be exercised without a special production route.
+ */
+export function guardedHttpHandler(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>,
+  log: (message: string) => void,
+): (req: http.IncomingMessage, res: http.ServerResponse) => void {
+  return (req, res): void => {
+    void Promise.resolve().then(() => handler(req, res)).catch((error: unknown) => {
+      try { log(t('HTTP : {0}', error instanceof Error ? error.message : String(error))); } catch { /* diagnostic only */ }
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+        if (!res.writableEnded) res.end('erreur interne');
+      } catch { try { res.destroy(); } catch { /* already gone */ } }
+    });
+  };
+}
+
+const effectivePort = (url: URL): string => url.port || (url.protocol === 'https:' ? '443' : '80');
 
 function exactHttpOrigin(origin: string): URL | null {
   try {
+    if (origin !== origin.trim() || !/^https?:\/\/[^/?#]+$/i.test(origin)) return null;
     const u = new URL(origin);
-    return /^https?:$/.test(u.protocol) && u.origin === origin && !u.username && !u.password ? u : null;
+    return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u : null;
   } catch { return null; }
 }
 
@@ -169,7 +202,7 @@ const credential = (secret: string | undefined): StoredCredential | null => {
 };
 const credentialMatches = (value: unknown, stored: StoredCredential | null): Promise<boolean> => {
   if (!stored) return Promise.resolve(false);
-  const valid = typeof value === 'string' && value.length > 0 && value.length <= 128;
+  const valid = typeof value === 'string' && /^[\x21-\x7e]{1,128}$/.test(value);
   return new Promise((resolve, reject) => {
     scrypt(valid ? value : '\0', stored.salt, stored.digest.length, (error, derived) => {
       if (error) reject(error);
@@ -196,20 +229,35 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       throw new Error('deux codes réseau forts et distincts sont requis');
     }
   }
+  // Validate key material before installing listeners, quotas or read-only
+  // suspensions, so a synchronous HTTPS setup failure has no side effects.
+  if (o.tls) createSecureContext({ cert: o.tls.cert, key: o.tls.key });
   const credentials = { admin: credential(o.pins?.admin), operator: credential(o.pins?.operator) };
   const pinRequired = !!(credentials.admin || credentials.operator);
   const sb = o.sandbox;
+  const sandboxQuota = sb ? o.library.setQuota(sb.maxLibrary) : null;
+  const listenerCleanup: (() => void)[] = [];
+  const listen = (
+    source: { on(event: string, listener: (...args: any[]) => void): unknown; off(event: string, listener: (...args: any[]) => void): unknown },
+    event: string,
+    listener: (...args: any[]) => void,
+  ): void => {
+    source.on(event, listener);
+    listenerCleanup.push(() => source.off(event, listener));
+  };
   // Keep only the per-start salted derivations in the long-lived server closure.
   o.pins = undefined;
+  const suspendedProxies = new Map<NonNullable<ReturnType<Hub['get']>>['proxy'], boolean>();
+  const levelersWereReadOnly = o.levelers?.isReadOnly ?? false;
   if (o.readOnly) {
     const suspendAutomaticWrites = (): void => {
       for (const d of o.hub.devices.values()) {
-        d.proxy.on = false;
-        d.proxy.attached?.setWatch(0);
+        if (!suspendedProxies.has(d.proxy)) suspendedProxies.set(d.proxy, d.proxy.isSuspended);
+        d.proxy.setSuspended(true);
       }
     };
     suspendAutomaticWrites();
-    o.hub.on('devices', suspendAutomaticWrites);
+    listen(o.hub, 'devices', suspendAutomaticWrites);
     o.levelers?.setReadOnly(true);
   }
   const log = o.log ?? ((m: string) => console.log(m));
@@ -294,23 +342,23 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     if (wait <= 0) flush();
     else st.timer ??= setTimeout(flush, wait);
   };
-  o.hub.on('snapshot', (key: string, snap: SessionSnapshot) => pushSnapshot(key, snap));
-  o.hub.on('action', (key: string, a: { action: Action; channels: number[] }) => {
+  listen(o.hub, 'snapshot', (key: string, snap: SessionSnapshot) => pushSnapshot(key, snap));
+  listen(o.hub, 'action', (key: string, a: { action: Action; channels: number[] }) => {
     const from = origin.get(key);
     toSubs(key, { t: 'action', action: a.action, origin: from?.client ?? 0, seq: from?.seq ?? 0 });
   });
-  o.hub.on('meters', (key: string, m: { db: number[]; status: number }) => toSubs(key, { t: 'meters', db: m.db.map((v) => Math.round(v * 10) / 10), status: m.status }));
-  o.hub.on('frame', (key: string, f: { dir: string; hex: string; t: number }) => toSubs(
+  listen(o.hub, 'meters', (key: string, m: { db: number[]; status: number }) => toSubs(key, { t: 'meters', db: m.db.map((v) => Math.round(v * 10) / 10), status: m.status }));
+  listen(o.hub, 'frame', (key: string, f: { dir: string; hex: string; t: number }) => toSubs(
     key,
     { t: 'frame', dir: f.dir, hex: f.hex, at: f.t },
     (c) => c.role === 'admin' && c.debug.has(key),
   ));
-  o.levelers?.on('state', (key: string, state: unknown) => toSubs(key, { t: 'leveler', state }));
-  o.hub.on('proxy', (key: string, state: unknown) => {
+  if (o.levelers) listen(o.levelers, 'state', (key: string, state: unknown) => toSubs(key, { t: 'leveler', state }));
+  listen(o.hub, 'proxy', (key: string, state: unknown) => {
     for (const c of clients.values()) if (c.subs.has(key)) send(c, { t: 'proxy', key: publicKey(key), state: proxyFor(c, state) });
   });
-  o.hub.on('external', (key: string, change: unknown) => toSubs(key, { t: 'external', change }));
-  o.hub.on('devices', (list) => {
+  listen(o.hub, 'external', (key: string, change: unknown) => toSubs(key, { t: 'external', change }));
+  listen(o.hub, 'devices', (list: DeviceInfo[]) => {
     for (const c of clients.values()) send(c, { t: 'devices', list: devicesFor(c, list) });
     if (!o.readOnly) o.onDevicesChanged?.();
   });
@@ -318,22 +366,37 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
   // ----------------------------------------------------------------- requests
   // a few wrong PINs from one address lock that address out for a while (4-digit PINs are short)
   const failures = new Map<string, { count: number; until: number }>();
-  const checkPin = async (c: Client, ip: string, pin: unknown): Promise<Role> => {
+  const pinQueues = new Map<string, Promise<void>>();
+  const serializedPin = <T>(ip: string, operation: () => Promise<T>): Promise<T> => {
+    const previous = pinQueues.get(ip) ?? Promise.resolve();
+    const result = previous.then(operation, operation);
+    const tail = result.then(() => undefined, () => undefined);
+    pinQueues.set(ip, tail);
+    void tail.finally(() => { if (pinQueues.get(ip) === tail) pinQueues.delete(ip); });
+    return result;
+  };
+  const checkPin = (c: Client, ip: string, pin: unknown): Promise<Role> => serializedPin(ip, async () => {
+    const supplied = pin !== undefined && pin !== null && pin !== '';
+    if (!pinRequired) { c.role = 'admin'; return c.role; }
+    // Anonymous viewers cost no KDF, remain available during a PIN lockout,
+    // and never reset or otherwise change its failure record.
+    if (!supplied) { c.role = 'viewer'; return c.role; }
+    const now = Date.now();
     const f = failures.get(ip);
-    if (f && f.until > Date.now()) throw new Error('trop de codes erronés, réessayez dans une minute');
-    if (f && f.until > 0) failures.delete(ip); // deliberate expiry, not an anonymous hello
-    const role = await roleOf(pin);
-    const pinGiven = pin !== undefined && pin !== null && pin !== '';
-    if (pinGiven && role === 'viewer') {
+    if (f && f.until > now) throw new Error('trop de codes erronés, réessayez dans une minute');
+    if (f && f.until > 0) failures.delete(ip);
+    const validShape = typeof pin === 'string' && /^[\x21-\x7e]{1,128}$/.test(pin);
+    const role = validShape ? await roleOf(pin) : 'viewer';
+    if (role === 'viewer') {
       const n = (failures.get(ip)?.count ?? 0) + 1;
       failures.set(ip, { count: n, until: n >= 5 ? Date.now() + 60_000 : 0 });
       if (n >= 5) log(`trop de codes erronés depuis ${ip}`);
       throw new Error('code incorrect');
     }
-    if (role !== 'viewer') failures.delete(ip);
+    failures.delete(ip);
     c.role = role;
     return role;
-  };
+  });
   const roleOf = async (pin: unknown): Promise<Role> => {
     if (!pinRequired) return 'admin';
     // Evaluate both roles so a valid administrator code does not take a shorter comparison path.
@@ -524,7 +587,6 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
           case 'reference': {
             needAdmin(c);
             requireWritable(d.session ?? undefined);
-            if (sb && (await o.library.list()).length >= sb.maxLibrary) throw new Error('bibliothèque pleine sur cette instance de démonstration');
             return await d.proxy.takeReference();
           }
           case 'restore': needAdmin(c); requireWritable(d.session ?? undefined); return await d.proxy.restore();
@@ -546,11 +608,6 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       case 'library.save': {
         needAdmin(c);
         if (o.readOnly) immutable();
-        if (sb) {
-          const id = (m.entry as { id?: unknown } | null)?.id;
-          const list = await o.library.list();
-          if (list.length >= sb.maxLibrary && !list.some((e) => e.id === id)) throw new Error('bibliothèque pleine sur cette instance de démonstration');
-        }
         return o.library.save(m.entry as Parameters<Library['save']>[0]);
       }
       case 'library.remove': needAdmin(c); if (o.readOnly) immutable(); await o.library.remove(String(m.id)); return true;
@@ -560,8 +617,10 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
 
   // ----------------------------------------------------------------- HTTP
   const webRoot = o.webDir ? resolve(o.webDir) : null;
-  const onRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-    const url = new URL(req.url ?? '/', 'http://x');
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    let url: URL;
+    try { url = new URL(req.url ?? '/', 'http://x'); }
+    catch { res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }); res.end('adresse invalide'); return; }
     if (url.pathname === '/api/health') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
@@ -588,6 +647,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
       res.end(body);
     } catch { res.writeHead(404); res.end('introuvable'); }
   };
+  const onRequest = guardedHttpHandler(handleRequest, log);
   const server = o.tls ? https.createServer({ cert: o.tls.cert, key: o.tls.key }, onRequest) : http.createServer(onRequest);
 
   const ownOrigins = (): string[] => {
@@ -630,11 +690,22 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     }
   }, HEARTBEAT_MS);
   heartbeat.unref();
-  const stopTimers = (): void => {
+  let cleaned = false;
+  const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
     clearInterval(heartbeat);
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    for (const state of snapTimers.values()) if (state.timer) clearTimeout(state.timer);
+    snapTimers.clear();
+    for (const remove of listenerCleanup.splice(0)) remove();
+    if (sandboxQuota) o.library.clearQuota(sandboxQuota);
+    if (o.readOnly) {
+      for (const [proxy, wasSuspended] of suspendedProxies) proxy.setSuspended(wasSuspended);
+      if (!levelersWereReadOnly) o.levelers?.setReadOnly(false);
+    }
   };
-  server.on('close', stopTimers);
+  server.on('close', cleanup);
 
   wss.on('connection', (ws, req) => {
     const c: Client = {
@@ -646,15 +717,26 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
     nobodyLeft();
     alive.add(ws);
     ws.on('pong', () => alive.add(ws));
+    ws.on('error', (error) => {
+      log(t('WebSocket client : {0}', (error as Error).message));
+      try { ws.terminate(); } catch { /* already closed */ }
+    });
     log(`client ${c.id} connecté (${req.socket.remoteAddress})`);
+    let messages: Promise<void> = Promise.resolve();
     ws.on('message', (raw) => {
-      let m: Record<string, unknown>;
-      try { m = JSON.parse(String(raw)) as Record<string, unknown>; } catch { return; }
-      const rid = m.rid;
-      handle(c, m).then(
-        (value) => { if (rid !== undefined) send(c, { t: 'result', rid, ok: true, value }); },
-        (e: Error) => { if (rid !== undefined) send(c, { t: 'result', rid, ok: false, error: e.message }); },
-      );
+      messages = messages.then(async () => {
+        let parsed: unknown;
+        try { parsed = JSON.parse(String(raw)); } catch { return; }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        const m = parsed as Record<string, unknown>;
+        const rid = m.rid;
+        try {
+          const value = await handle(c, m);
+          if (rid !== undefined) send(c, { t: 'result', rid, ok: true, value });
+        } catch (error) {
+          if (rid !== undefined) send(c, { t: 'result', rid, ok: false, error: (error as Error).message });
+        }
+      }, () => undefined);
     });
     ws.on('close', () => { clients.delete(c.id); log(`client ${c.id} parti`); nobodyLeft(); });
     send(c, {
@@ -665,7 +747,7 @@ export function startServer(o: ServerOptions): Promise<http.Server | https.Serve
 
   return new Promise((res, rej) => {
     const failed = (error: Error): void => {
-      stopTimers();
+      cleanup();
       // The WebSocket server is already attached, even though the TCP listener never opened.
       // Close it explicitly so a busy port cannot leave a heartbeat or server handle behind.
       try { wss.close(() => {}); } catch { /* the TCP server never reached listening */ }

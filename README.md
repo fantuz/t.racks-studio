@@ -207,20 +207,24 @@ against the configured endpoints; wildcard and missing browser origins are rejec
 container demo is the only wildcard exception: it requires exact same-origin Host/Origin headers,
 hides stale physical records and refuses their add, probe, connect, remove and control paths. Each
 demo bridge child also needs a fresh one-use 256-bit capability tied to its newly recreated private
-data directory; `--sandbox` by itself never relaxes LAN preflight. Public health is redacted. Raw
+data directory; the marker is atomically claimed and deleted before authority is issued, so two
+starters cannot reuse it. `--sandbox` by itself never relaxes LAN preflight. Public health is redacted. Raw
 frames, port paths and library data require administrator access.
 
 The bridge replaces each supplied access code with a separately salted, per-start scrypt derivation
-and verifies attempts with constant-time digest comparison. The browser keeps a successful code only
+and verifies attempts with constant-time digest comparison. Attempts are serialized per source
+address, while an anonymous viewer hello performs no password derivation. The browser keeps a successful code only
 in the live page memory; it is never written to local storage, so a refresh may ask for it again.
 Viewer and operator snapshots expose only the system device ID and IP address, never raw system
 memory or password-bearing fields. Browser-visible device identities are persisted random IDs, not
 transport-derived keys; USB/serial paths, path-bearing labels and transport errors stay admin-only,
-and old path-bearing `lastDevice` preferences are erased on load.
+and old path-bearing `lastDevice` preferences are erased on load. Browser-local WebHID and Web Serial
+devices use the same persisted opaque identity scheme; their transport keys remain internal.
 
 `--read-only` adds a server-wide guard, and a DSP whose model capability is read-only inherits the
 same device-write guard even without that switch. It also suspends automatic gain, proxy relay and
-bridge-state persistence for that run. Whole-unit and all-preset downloads are blocked in read-only
+bridge-state persistence for that run without creating, migrating or flushing data files; the web
+client removes every write control as soon as it receives this global capability. Whole-unit and all-preset downloads are blocked in read-only
 mode because affected firmware performs them by recalling presets. Automated certificate generation
 and cookie-based LAN sessions remain future hardening work.
 

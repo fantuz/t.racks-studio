@@ -164,7 +164,8 @@ Sécurité :
 - en écoute réseau, les deux codes doivent venir de l’environnement et non de la ligne de commande ;
   le pont ne conserve que des dérivations scrypt salées à chaque démarrage et compare les empreintes
   en temps constant ; le navigateur garde le code uniquement en mémoire vive ;
-- cinq codes faux depuis une même adresse bloquent cette adresse une minute ;
+- les essais de code d’une même adresse sont sérialisés, y compris entre connexions ; cinq codes faux
+  la bloquent une minute, tandis qu’un accès lecteur sans code ne lance aucun calcul scrypt ;
 - le WebSocket n’accepte que l’origine exacte du pont ou celles données explicitement avec
   `--allow-origin` ; l’en-tête Host doit aussi désigner exactement l’écoute configurée, et les
   jokers sont refusés ;
@@ -172,7 +173,8 @@ Sécurité :
   y être identiques, et le bac à sable masque puis refuse tout ancien appareil LAN physique, USB ou
   série ; seuls les émulateurs sur l’adresse de bouclage et les DSP synthétiques restent accessibles ;
   chaque processus pont reçoit en outre une capacité aléatoire de 256 bits, consommable une seule
-  fois avec un marqueur privé lié à son dossier de données recréé ; `--sandbox` seul ne l’accorde pas ;
+  fois avec un marqueur privé lié à son dossier de données recréé, revendiqué atomiquement puis
+  supprimé avant d’accorder la capacité ; `--sandbox` seul ne l’accorde pas ;
 - l’état HTTP public est expurgé ; les trames brutes, chemins de ports et données de bibliothèque
   sont réservés à l’administrateur ;
 - les instantanés d’un lecteur ou opérateur ne contiennent que l’identifiant et l’adresse IP du
@@ -180,12 +182,14 @@ Sécurité :
 - chaque appareil a un identifiant public aléatoire stable ; la clé dérivée du transport reste dans
   le serveur et les chemins USB/série, libellés qui les reprennent et erreurs brutes sont expurgés
   pour les lecteurs et opérateurs ; les anciennes préférences navigateur qui contiennent une clé de
-  transport sont supprimées ;
+  transport sont supprimées ; les appareils WebHID/Web Serial locaux utilisent les mêmes identifiants
+  opaques et stables ;
 - une requête anonyme ne remet pas à zéro le compteur de codes erronés ; seul un code opérateur ou
   administrateur valide, ou l’expiration explicite du verrouillage, le fait ;
 - `--read-only` interdit toute modification, même à l’administrateur, et les modèles déclarés en
   lecture seule refusent toujours les commandes d’écriture ; le gain automatique, le relais proxy
-  et l’enregistrement de l’état du pont sont suspendus pendant cette exécution ; la lecture de tous
+  et l’enregistrement de l’état du pont sont suspendus pendant cette exécution, sans création,
+  migration ni vidage de fichiers ; l’interface masque aussi chaque chemin d’écriture ; la lecture de tous
   les presets et le téléchargement complet sont aussi refusés car ils rappellent des presets ;
 - chaque argument reçu est vérifié (`rpc.ts`) avant d’atteindre la session.
 

@@ -1,15 +1,17 @@
 // End-to-end tests of the bridge: real HTTP / WebSocket server, demo devices, several clients.
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { access, chmod, copyFile, mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { access, chmod, copyFile, link, mkdtemp, mkdir, readFile, readdir, rename, symlink, unlink, writeFile, rm } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { AddressInfo } from 'node:net';
+import { connect as netConnect, createServer as createNetServer, type AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { CMD, GAIN_RAW_0DB, PROXY_TAG, PROXY_WATCH_MS, type ProxyState, type SourceSpec } from '@dsp-studio/protocol';
 import { Hub, type DeviceInfo } from '../src/hub.ts';
 import { Library } from '../src/library.ts';
-import { hostAllowed, isLoopbackHost, originAllowed, publicSandboxCapability, sameOriginHost, sandboxOf, startServer } from '../src/server.ts';
+import { Levelers } from '../src/leveler.ts';
+import { guardedHttpHandler, hostAllowed, isLoopbackHost, originAllowed, publicSandboxCapability, sameOriginHost, sandboxOf, startServer } from '../src/server.ts';
 import {
   consumePublicSandbox, listenerFailureMessage, loadSaved, parseArgs, PUBLIC_SANDBOX_MARKER,
 } from '../src/main.ts';
@@ -22,10 +24,11 @@ class TestClient {
   msgs: Msg[] = [];
   private rid = 0;
   private waiters: { f: (m: Msg) => boolean; res: (m: Msg) => void }[] = [];
-  constructor(url: string, origin?: string, host?: string) {
+  constructor(url: string, origin?: string, host?: string, localAddress?: string) {
     this.ws = new WebSocket(url, {
       ...(origin ? { origin } : {}),
       ...(host ? { headers: { Host: host } } : {}),
+      ...(localAddress ? { localAddress } : {}),
     });
     this.ws.on('message', (raw) => {
       const m = JSON.parse(String(raw)) as Msg;
@@ -61,6 +64,17 @@ async function waitOnline(hub: Hub, key: string): Promise<void> {
     await new Promise((r) => setTimeout(r, 20));
   }
   throw new Error('device not online');
+}
+
+async function tree(dir: string, root = dir): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    const path = join(dir, entry.name);
+    const relative = path.slice(root.length + 1).replace(/\\/g, '/');
+    if (entry.isDirectory()) Object.assign(out, await tree(path, root));
+    else out[relative] = (await readFile(path)).toString('base64');
+  }
+  return out;
 }
 
 describe('bridge server (open access)', () => {
@@ -210,7 +224,16 @@ describe('bridge server (open access)', () => {
     expect(hostAllowed('evil.example', ['192.168.1.5:8080'])).toBe(false);
     expect(hostAllowed(undefined, ['192.168.1.5:8080'])).toBe(false);
     expect(sameOriginHost('demo.example:8080', 'http://demo.example:8080', 'http:')).toBe(true);
-    expect(sameOriginHost('demo.example:8080', 'https://demo.example:8080', 'http:')).toBe(false);
+    expect(sameOriginHost('demo.example:8080', 'https://demo.example:8080', 'http:')).toBe(true);
+    expect(sameOriginHost('demo.example', 'http://demo.example:80', 'http:')).toBe(true);
+    expect(sameOriginHost('DEMO.example:443', 'https://demo.EXAMPLE', 'http:')).toBe(true);
+    expect(sameOriginHost('demo.example', 'https://demo.example:443', 'https:')).toBe(true);
+    expect(sameOriginHost('demo.example', 'http://demo.example', 'https:')).toBe(false);
+    expect(sameOriginHost('demo.example:8080', 'ftp://demo.example:8080', 'http:')).toBe(false);
+    expect(sameOriginHost('demo.example:8080', 'https://user@demo.example:8080', 'http:')).toBe(false);
+    expect(sameOriginHost('demo.example:8080', ' https://demo.example:8080', 'http:')).toBe(false);
+    expect(sameOriginHost('demo.example:8080', 'https://demo.example:8080 ', 'http:')).toBe(false);
+    expect(sameOriginHost(' demo.example:8080', 'https://demo.example:8080', 'http:')).toBe(false);
     expect(sameOriginHost('192.0.2.10:8080', 'http://evil.example:8080', 'http:')).toBe(false);
     expect(sameOriginHost('demo.example:8080', undefined, 'http:')).toBe(false);
     expect(isLoopbackHost('127.0.0.1')).toBe(true);
@@ -221,6 +244,67 @@ describe('bridge server (open access)', () => {
     expect(isLoopbackHost('localhost.example')).toBe(false);
     expect(isLoopbackHost(' localhost ')).toBe(false);
     expect(isLoopbackHost('[::1]')).toBe(false);
+  });
+
+  it('survives non-object, malformed and oversized WebSocket input', async () => {
+    const c = new TestClient(url);
+    await c.open();
+    for (const value of ['null', 'true', '42', '"text"', '[]', '{']) c.ws.send(value);
+    c.ws.send('{"t":"hello",', { fin: false });
+    c.ws.send('"rid":77}', { fin: true });
+    expect(await c.wait((m) => m.t === 'result' && m.rid === 77)).toMatchObject({ ok: true });
+    expect(await c.req({ t: 'hello' })).toMatchObject({ ok: true });
+    c.ws.send(Buffer.alloc(4 * 1024 * 1024 + 1));
+    await new Promise<void>((resolve) => c.ws.once('close', () => resolve()));
+    const health = await (await fetch(`${base}/api/health`)).json();
+    expect(health).toMatchObject({ ok: true });
+
+    const aborted = new WebSocket(url);
+    await new Promise<void>((resolveOpen, reject) => {
+      aborted.once('open', resolveOpen);
+      aborted.once('error', reject);
+    });
+    aborted.terminate();
+    await new Promise<void>((resolveClose) => aborted.once('close', () => resolveClose()));
+    expect(await (await fetch(`${base}/api/health`)).json()).toMatchObject({ ok: true });
+  });
+
+  it('turns unexpected async HTTP failures into one 500 and never rewrites a completed response', async () => {
+    const log = vi.fn();
+    const response = {
+      writableEnded: false, destroyed: false, headersSent: false,
+      writeHead: vi.fn(function (this: { headersSent: boolean }) { this.headersSent = true; return this; }),
+      end: vi.fn(function (this: { writableEnded: boolean }) { this.writableEnded = true; return this; }),
+      destroy: vi.fn(),
+    };
+    guardedHttpHandler(async () => { throw new Error('synthetic handler failure'); }, log)({} as never, response as never);
+    await vi.waitFor(() => expect(response.end).toHaveBeenCalledTimes(1));
+    expect(response.writeHead).toHaveBeenCalledWith(500, expect.any(Object));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('synthetic handler failure'));
+
+    const ended = {
+      writableEnded: true, destroyed: false, headersSent: true,
+      writeHead: vi.fn(), end: vi.fn(), destroy: vi.fn(),
+    };
+    guardedHttpHandler(async () => { throw new Error('late failure'); }, log)({} as never, ended as never);
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining('late failure')));
+    expect(ended.writeHead).not.toHaveBeenCalled();
+    expect(ended.end).not.toHaveBeenCalled();
+  });
+
+  it('survives malformed raw HTTP request targets', async () => {
+    const port = (server.address() as AddressInfo).port;
+    const response = await new Promise<string>((resolveResponse, reject) => {
+      const socket = netConnect(port, '127.0.0.1');
+      let text = '';
+      socket.setEncoding('utf8');
+      socket.on('connect', () => socket.write('GET http://[ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'));
+      socket.on('data', (chunk) => { text += chunk; });
+      socket.on('end', () => resolveResponse(text));
+      socket.on('error', reject);
+    });
+    expect(response).toMatch(/400|adresse invalide/i);
+    expect(await (await fetch(`${base}/api/health`)).json()).toMatchObject({ ok: true });
   });
 });
 
@@ -368,28 +452,108 @@ describe('bridge server (PIN roles)', () => {
       expect(await c.req({ t: 'hello', pin: '4321' })).toMatchObject({ ok: true, value: { role: 'admin' } });
     } finally { c.close(); now.mockRestore(); }
   });
+
+  it('serializes concurrent guesses and never lets an in-flight valid PIN bypass lockout', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_900_000_000_000);
+    const a = new TestClient(url);
+    const b = new TestClient(url);
+    try {
+      await Promise.all([a.open(), b.open()]);
+      const attempts = [
+        a.req({ t: 'hello', pin: 'bad-1' }), b.req({ t: 'hello', pin: 'bad-2' }),
+        a.req({ t: 'hello', pin: 'bad-3' }), b.req({ t: 'hello', pin: 'bad-4' }),
+        a.req({ t: 'hello', pin: '\n' }), b.req({ t: 'hello', pin: '4321' }),
+      ];
+      const results = await Promise.all(attempts);
+      expect(results.slice(0, 5).every((r) => !r.ok)).toBe(true);
+      expect(results[5]).toMatchObject({ ok: false, error: 'trop de codes erronés, réessayez dans une minute' });
+      expect(await a.req({ t: 'hello' })).toMatchObject({ ok: true, value: { role: 'viewer' } });
+      now.mockReturnValue(1_900_000_060_001);
+      expect(await b.req({ t: 'hello', pin: '4321' })).toMatchObject({ ok: true, value: { role: 'admin' } });
+    } finally { a.close(); b.close(); now.mockRestore(); }
+  });
+
+  it('counts malformed supplied PINs, keeps empty viewer hello free, and isolates addresses', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(2_000_000_000_000);
+    const first = new TestClient(url, undefined, undefined, '127.0.0.1');
+    const other = new TestClient(url, undefined, undefined, '127.0.0.2');
+    try {
+      await Promise.all([first.open(), other.open()]);
+      for (let i = 0; i < 8; i++) {
+        expect(await first.req({ t: 'hello' })).toMatchObject({ ok: true, value: { role: 'viewer' } });
+        expect(await first.req({ t: 'hello', pin: '' })).toMatchObject({ ok: true, value: { role: 'viewer' } });
+      }
+      for (const pin of ['\n', 'x'.repeat(129), [], {}, 17]) {
+        expect(await first.req({ t: 'hello', pin })).toMatchObject({ ok: false, error: 'code incorrect' });
+      }
+      expect(await first.req({ t: 'hello', pin: '4321' })).toMatchObject({ ok: false, error: 'trop de codes erronés, réessayez dans une minute' });
+      expect(await other.req({ t: 'hello', pin: '4321' })).toMatchObject({ ok: true, value: { role: 'admin' } });
+      now.mockReturnValue(2_000_000_060_001);
+      expect(await first.req({ t: 'hello', pin: '4321' })).toMatchObject({ ok: true, value: { role: 'admin' } });
+    } finally { first.close(); other.close(); now.mockRestore(); }
+  });
 });
 
 describe('bridge server (read-only boundary)', () => {
+  it('preflights invalid HTTPS material before installing read-only state or listeners', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-bad-tls-'));
+    const hub = new Hub();
+    const device = hub.add({ kind: 'demo', model: 'dsp206' }, 'TLS', false, { proxy: true });
+    const levelers = new Levelers(hub, null);
+    await levelers.init();
+    const before = hub.eventNames().map((name) => [name, hub.listenerCount(name)] as const);
+    try {
+      expect(() => startServer({
+        port: 0, host: '127.0.0.1', webDir: null, library: new Library(dir), hub, levelers,
+        tls: { cert: 'not a certificate', key: 'not a key' }, readOnly: true, log: () => {},
+      })).toThrow();
+      expect(hub.eventNames().map((name) => [name, hub.listenerCount(name)] as const)).toEqual(before);
+      expect(device.proxy.isSuspended).toBe(false);
+      expect(levelers.isReadOnly).toBe(false);
+    } finally {
+      levelers.close();
+      await hub.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('does not replace an existing listener when the port is busy', async () => {
     const firstDir = await mkdtemp(join(tmpdir(), 'dsp-bridge-busy-a-'));
     const secondDir = await mkdtemp(join(tmpdir(), 'dsp-bridge-busy-b-'));
     const firstHub = new Hub();
     const secondHub = new Hub();
+    const secondDevice = secondHub.add({ kind: 'demo', model: 'dsp206' }, 'Second', false, { proxy: true });
+    const levelers = new Levelers(secondHub, null);
+    await levelers.init();
     const first = await startServer({
       port: 0, host: '127.0.0.1', webDir: null, library: new Library(firstDir), hub: firstHub, log: () => {},
     });
     const port = (first.address() as AddressInfo).port;
+    const before = secondHub.eventNames().map((name) => [name, secondHub.listenerCount(name)] as const);
     try {
       await expect(startServer({
-        port, host: '127.0.0.1', webDir: null, library: new Library(secondDir), hub: secondHub, log: () => {},
+        port, host: '127.0.0.1', webDir: null, library: new Library(secondDir), hub: secondHub, levelers, readOnly: true, log: () => {},
       })).rejects.toMatchObject({ code: 'EADDRINUSE' });
+      expect(secondHub.eventNames().map((name) => [name, secondHub.listenerCount(name)] as const)).toEqual(before);
+      expect(secondDevice.proxy.isSuspended).toBe(false);
+      expect(levelers.isReadOnly).toBe(false);
       const health = await (await fetch(`http://127.0.0.1:${port}/api/health`)).json();
       expect(health).toMatchObject({ ok: true });
+      const retry = await startServer({
+        port: 0, host: '127.0.0.1', webDir: null, library: new Library(secondDir), hub: secondHub, levelers, readOnly: true, log: () => {},
+      });
+      expect(secondDevice.proxy.isSuspended).toBe(true);
+      expect(levelers.isReadOnly).toBe(true);
+      retry.close();
+      await new Promise<void>((resolve) => retry.once('close', resolve));
+      expect(secondHub.eventNames().map((name) => [name, secondHub.listenerCount(name)] as const)).toEqual(before);
+      expect(secondDevice.proxy.isSuspended).toBe(false);
+      expect(levelers.isReadOnly).toBe(false);
     } finally {
       first.close();
       await firstHub.close();
       await secondHub.close();
+      levelers.close();
       await rm(firstDir, { recursive: true, force: true });
       await rm(secondDir, { recursive: true, force: true });
     }
@@ -415,6 +579,29 @@ describe('bridge server (read-only boundary)', () => {
     }
   });
 
+  it('accepts an HTTPS same-host Origin when an HTTP public backend is behind TLS termination', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-proxy-origin-'));
+    const library = new Library(join(dir, 'lib'));
+    await library.init();
+    const hub = new Hub();
+    const server = await startServer({
+      port: 0, host: '0.0.0.0', webDir: null, library, hub, sandbox: sandboxOf([]),
+      publicSandbox: publicSandboxCapability(), log: () => {},
+    });
+    const port = (server.address() as AddressInfo).port;
+    const accepted = new TestClient(`ws://127.0.0.1:${port}/ws`, `https://demo.example:${port}`, `demo.example:${port}`);
+    let rejected: TestClient | null = null;
+    try {
+      await accepted.open();
+      expect(await accepted.req({ t: 'hello' })).toMatchObject({ ok: true });
+      rejected = new TestClient(`ws://127.0.0.1:${port}/ws`, `https://evil.example:${port}`, `demo.example:${port}`);
+      await expect(rejected.open()).rejects.toThrow();
+    } finally {
+      accepted.close(); rejected?.close(); server.close(); await hub.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('blocks every persistent or device write even for an administrator', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-ro-'));
     const library = new Library(join(dir, 'lib'));
@@ -435,7 +622,8 @@ describe('bridge server (read-only boundary)', () => {
       });
       await c.open();
       expect((await c.req({ t: 'hello' })).value).toMatchObject({ role: 'admin', readOnly: true });
-      expect(d.proxy.on).toBe(false);
+      expect(d.proxy.on).toBe(true);
+      expect(d.session!.watchMs).toBe(0);
       const before = d.session!.config!.inputs[0].gain;
       const denied = { ok: false, error: 'mode lecture seule : modification interdite' };
       expect(await c.req({ t: 'action', key: d.key, action: { t: 'gain', ch: 0, raw: 250 } })).toMatchObject(denied);
@@ -454,6 +642,42 @@ describe('bridge server (read-only boundary)', () => {
       offFrames(); c.close(); server.close(); await hub.close(); await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('starts and stops the real bridge read-only without changing its data tree', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-ro-tree-'));
+    await writeFile(join(dir, 'bridge.json'), JSON.stringify({
+      devices: [{ spec: { kind: 'demo', model: 'dsp206' }, publicId: 'legacy-invalid-id', label: 'Legacy' }],
+    }, null, 1));
+    await writeFile(join(dir, 'leveler.json'), JSON.stringify({ devices: {} }, null, 1));
+    const before = await tree(dir);
+    const probe = createNetServer();
+    await new Promise<void>((resolveListen) => probe.listen(0, '127.0.0.1', resolveListen));
+    const port = (probe.address() as AddressInfo).port;
+    await new Promise<void>((resolveClose) => probe.close(() => resolveClose()));
+    const child = spawn(process.execPath, [
+      resolve('apps/bridge/src/main.ts'), '--read-only', '--quiet', '--data', dir, '--port', String(port),
+    ], { cwd: resolve('.'), stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    try {
+      let ready = false;
+      for (let i = 0; i < 100 && !ready; i++) {
+        try { ready = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { /* starting */ }
+        if (!ready) await new Promise((resolveWait) => setTimeout(resolveWait, 30));
+      }
+      expect(ready, stderr).toBe(true);
+    } finally {
+      child.kill('SIGTERM');
+      await new Promise<void>((resolveExit) => {
+        if (child.exitCode !== null) resolveExit(); else child.once('exit', () => resolveExit());
+      });
+    }
+    expect(await tree(dir)).toEqual(before);
+    await expect(access(join(dir, 'library'))).rejects.toThrow();
+    await expect(access(join(dir, 'leveler-history'))).rejects.toThrow();
+    await rm(dir, { recursive: true, force: true });
+  }, 15_000);
 
   it('inherits the DSP204 model capability even when the server is otherwise writable', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsp-bridge-204-ro-'));
@@ -768,6 +992,7 @@ describe('command line', () => {
 
       const misplaced = createPublicSandboxGrant(first);
       expect(misplaced.token).not.toBe(grant.token);
+      await chmod(other, 0o700);
       await copyFile(misplaced.marker, join(other, PUBLIC_SANDBOX_MARKER));
       await expect(consumePublicSandbox(other, true, misplaced.token)).rejects.toThrow('invalide');
       await expect(access(join(other, PUBLIC_SANDBOX_MARKER))).rejects.toThrow();
@@ -775,6 +1000,74 @@ describe('command line', () => {
       await expect(consumePublicSandbox(other, true, 'A'.repeat(43))).rejects.toThrow('absent');
       const wrongMode = createPublicSandboxGrant(first);
       await expect(consumePublicSandbox(first, false, wrongMode.token)).rejects.toThrow('invalide');
+
+      const concurrent = createPublicSandboxGrant(first);
+      const raced = await Promise.allSettled([
+        consumePublicSandbox(first, true, concurrent.token),
+        consumePublicSandbox(first, true, concurrent.token),
+      ]);
+      expect(raced.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(raced.filter((result) => result.status === 'rejected')).toHaveLength(1);
+      await expect(consumePublicSandbox(first, true, concurrent.token)).rejects.toThrow('absent');
+
+      const hardlinked = createPublicSandboxGrant(first);
+      const alias = hardlinked.marker + '.alias';
+      try {
+        try {
+          await link(hardlinked.marker, alias);
+          await expect(consumePublicSandbox(first, true, hardlinked.token)).rejects.toThrow('non privé');
+        } catch (error) {
+          if (!['EPERM', 'EACCES', 'ENOTSUP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        }
+      } finally { await rm(alias, { force: true }); }
+
+      const deleted = createPublicSandboxGrant(first);
+      await rm(deleted.marker);
+      await expect(consumePublicSandbox(first, true, deleted.token)).rejects.toThrow('absent');
+
+      const moved = createPublicSandboxGrant(first);
+      const movedAside = moved.marker + '.moved';
+      await rename(moved.marker, movedAside);
+      await expect(consumePublicSandbox(first, true, moved.token)).rejects.toThrow('absent');
+      await rm(movedAside);
+
+      // Replacing the marker with an ordinary file never mints a capability,
+      // and the invalid replacement is consumed so it cannot be replayed.
+      const replaced = createPublicSandboxGrant(first);
+      await rm(replaced.marker);
+      await writeFile(replaced.marker, '{}', { mode: 0o600 });
+      await expect(consumePublicSandbox(first, true, replaced.token)).rejects.toThrow('invalide');
+      await expect(access(replaced.marker)).rejects.toThrow();
+
+      // A path through a symlink/junction is not the canonical data directory.
+      // Rejection happens before the genuine marker is renamed or deleted.
+      const canonical = createPublicSandboxGrant(first);
+      const dataAlias = join(root, 'first-alias');
+      try {
+        await symlink(first, dataAlias, process.platform === 'win32' ? 'junction' : 'dir');
+        expect(() => createPublicSandboxGrant(dataAlias)).toThrow('canonical');
+        await expect(consumePublicSandbox(dataAlias, true, canonical.token)).rejects.toThrow('canonique');
+        expect(await readFile(canonical.marker, 'utf8')).toContain('tokenHash');
+      } catch (error) {
+        if (!['EPERM', 'EACCES', 'ENOTSUP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      } finally { await unlink(dataAlias).catch(() => {}); }
+      expect(await consumePublicSandbox(first, true, canonical.token)).toBeDefined();
+
+      // Marker symlinks are rejected by both creation and consumption. File
+      // symlink creation is not granted to every Windows test account.
+      const external = join(root, 'external-marker');
+      await writeFile(external, '{}', { mode: 0o600 });
+      try {
+        await symlink(external, join(first, PUBLIC_SANDBOX_MARKER), 'file');
+        expect(() => createPublicSandboxGrant(first)).toThrow('private regular file');
+        await expect(consumePublicSandbox(first, true, 'A'.repeat(43))).rejects.toThrow('non privé');
+      } catch (error) {
+        if (!['EPERM', 'EACCES', 'ENOTSUP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      } finally { await rm(join(first, PUBLIC_SANDBOX_MARKER), { force: true }); }
+
+      // Every failed form above can recover only through a newly created grant.
+      const recovery = createPublicSandboxGrant(first);
+      expect(await consumePublicSandbox(first, true, recovery.token)).toBeDefined();
       if (process.platform !== 'win32') {
         const publicMarker = createPublicSandboxGrant(first);
         await chmod(publicMarker.marker, 0o644);
@@ -786,9 +1079,11 @@ describe('command line', () => {
   it('keeps bridge secrets and capability out of emulator and firmware child environments', () => {
     const clean = sanitizedChildEnv({
       PATH: 'safe', DSP_STUDIO_PIN: 'admin-secret', DSP_STUDIO_OPERATOR_PIN: 'operator-secret',
-      DSP_STUDIO_PUBLIC_SANDBOX_TOKEN: 'capability',
+      DSP_STUDIO_PUBLIC_SANDBOX_TOKEN: 'capability', GITHUB_TOKEN: 'runner-secret',
+      AWS_SECRET_ACCESS_KEY: 'cloud-secret', RANDOM_PRIVATE_VALUE: 'private', LANG: 'en_US.UTF-8',
     });
-    expect(clean).toEqual({ PATH: 'safe' });
+    expect(clean).toEqual({ PATH: 'safe', LANG: 'en_US.UTF-8' });
+    expect(JSON.stringify(clean)).not.toMatch(/runner-secret|cloud-secret|private|capability|admin-secret|operator-secret/);
   });
 
   it('issues credentials and a fresh capability only to each bridge child environment', async () => {
@@ -850,6 +1145,74 @@ describe('remembered devices', () => {
       await writeFile(file, JSON.stringify({ devices: [{ spec: { kind: 'usb', path: 'secret' }, publicId: 'bad' }] }));
       expect((await loadSaved(file)).devices[0].publicId).toBeUndefined();
       await first.close(); await restarted.close();
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('shared library boundaries', () => {
+  it('serializes concurrent sandbox saves and allows an in-place replacement', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-library-quota-'));
+    const library = new Library(dir);
+    await library.init();
+    library.setQuota(2, 4_000_000);
+    try {
+      const results = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => library.save({
+        kind: 'preset', model: 'dsp206', name: `Concurrent ${i}`, data: { i },
+      })));
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(2);
+      expect(await library.list()).toHaveLength(2);
+      const first = (await library.list())[0];
+      await expect(library.save({ kind: 'preset', model: 'dsp206', id: first.id, name: 'Replacement', data: {} })).resolves.toMatchObject({ id: first.id, name: 'Replacement' });
+      expect(await library.list()).toHaveLength(2);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it('never creates a directory or writes when constructed read-only', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsp-library-readonly-'));
+    const dir = join(root, 'missing-library');
+    const library = new Library(dir, { readOnly: true });
+    try {
+      await library.init();
+      expect(await library.list()).toEqual([]);
+      await expect(library.save({ kind: 'preset', model: 'dsp206', name: 'No', data: {} })).rejects.toThrow('lecture seule');
+      await expect(access(dir)).rejects.toThrow();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it('serializes byte quotas and preserves the previous entry when a replacement is too large', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-library-byte-quota-'));
+    const library = new Library(dir);
+    await library.init();
+    library.setQuota(10, 1_000);
+    try {
+      const writes = await Promise.allSettled(Array.from({ length: 4 }, (_, i) => library.save({
+        kind: 'preset', model: 'dsp206', name: `Bytes ${i}`, data: { blob: 'x'.repeat(400) },
+      })));
+      expect(writes.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      const [entry] = await library.list();
+      const before = await library.get(entry.id);
+      await expect(library.save({
+        kind: 'preset', model: 'dsp206', id: entry.id, name: 'Too large', data: { blob: 'x'.repeat(900) },
+      })).rejects.toThrow('pleine');
+      expect(await library.get(entry.id)).toEqual(before);
+      expect((await readdir(dir)).some((name) => name.endsWith('.tmp'))).toBe(false);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it('does not let an old server cleanup clear a newer sandbox quota lease', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsp-library-quota-lease-'));
+    const library = new Library(dir);
+    await library.init();
+    try {
+      const old = library.setQuota(1);
+      library.clearQuota(old);
+      library.setQuota(2);
+      const saved = await Promise.all([
+        library.save({ kind: 'preset', model: 'dsp206', name: 'One', data: {} }),
+        library.save({ kind: 'preset', model: 'dsp206', name: 'Two', data: {} }),
+      ]);
+      expect(saved).toHaveLength(2);
+      await expect(library.save({ kind: 'preset', model: 'dsp206', name: 'Three', data: {} })).rejects.toThrow('pleine');
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });

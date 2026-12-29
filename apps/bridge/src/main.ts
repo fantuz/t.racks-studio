@@ -5,9 +5,9 @@
 // <data>/bridge.json and lists them, not connected, at the next start, except the devices in proxy
 // mode that were connected when it stopped: those are connected again at once.
 
-import { existsSync } from 'node:fs';
-import { createHash, timingSafeEqual } from 'node:crypto';
-import { lstat, readFile, writeFile, rename, unlink } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { lstat, open, readFile, realpath, writeFile, rename, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -149,6 +149,22 @@ export function parseArgs(argv: string[], publicSandboxRequested = false): Args 
 
 interface PublicSandboxMarker { version: 1; data: string; tokenHash: string }
 
+async function privateDataDirectory(data: string): Promise<string> {
+  const exact = resolve(data);
+  const st = await lstat(exact);
+  const wrongOwner = typeof process.getuid === 'function' && st.uid !== process.getuid();
+  if (!st.isDirectory() || st.isSymbolicLink() || wrongOwner || (process.platform !== 'win32' && (st.mode & 0o077) !== 0)) {
+    throw new Error('dossier de démonstration publique non privé');
+  }
+  const canonical = await realpath(exact);
+  const comparable = (path: string): string => {
+    const plain = path.replace(/^\\\\\?\\/, '');
+    return process.platform === 'win32' ? plain.toLowerCase() : plain;
+  };
+  if (comparable(canonical) !== comparable(exact)) throw new Error('dossier de démonstration publique non canonique');
+  return exact;
+}
+
 /** Consume the one-use marker made by deploy/demo before any saved state is opened. */
 export async function consumePublicSandbox(
   data: string,
@@ -156,29 +172,55 @@ export async function consumePublicSandbox(
   token: string | undefined,
 ): Promise<PublicSandboxCapability | undefined> {
   if (!token) return undefined;
-  const marker = join(data, PUBLIC_SANDBOX_MARKER);
+  const marker = join(resolve(data), PUBLIC_SANDBOX_MARKER);
+  const claim = `${marker}.claim-${process.pid}-${randomUUID()}`;
+  let claimed = false;
+  let deleted = false;
   try {
     if (!sandbox || !/^[A-Za-z0-9_-]{43}$/.test(token) || Buffer.from(token, 'base64url').length !== 32) {
       throw new Error('capacité de démonstration publique invalide');
     }
-    const st = await lstat(marker);
-    const wrongOwner = typeof process.getuid === 'function' && st.uid !== process.getuid();
-    if (!st.isFile() || st.isSymbolicLink() || st.size > 2048 || wrongOwner || (process.platform !== 'win32' && (st.mode & 0o077) !== 0)) {
-      throw new Error('marqueur de démonstration publique non privé');
-    }
-    const parsed = JSON.parse(await readFile(marker, 'utf8')) as Partial<PublicSandboxMarker>;
-    const digest = createHash('sha256').update(token).digest();
-    const expected = typeof parsed.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(parsed.tokenHash)
-      ? Buffer.from(parsed.tokenHash, 'hex') : Buffer.alloc(0);
-    if (parsed.version !== 1 || parsed.data !== resolve(data) || expected.length !== digest.length || !timingSafeEqual(expected, digest)) {
-      throw new Error('capacité de démonstration publique invalide');
-    }
-    return publicSandboxCapability();
+    const canonical = await privateDataDirectory(data);
+    await rename(marker, claim);
+    claimed = true;
+    const pathStat = await lstat(claim);
+    if (pathStat.isSymbolicLink()) throw new Error('marqueur de démonstration publique non privé');
+    const handle = await open(claim, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const st = await handle.stat();
+      const contents = await handle.readFile('utf8');
+      const wrongOwner = typeof process.getuid === 'function' && st.uid !== process.getuid();
+      if (!st.isFile() || st.nlink !== 1 || st.dev !== pathStat.dev || st.ino !== pathStat.ino || st.size > 2048 || wrongOwner || (process.platform !== 'win32' && (st.mode & 0o077) !== 0)) {
+        throw new Error('marqueur de démonstration publique non privé');
+      }
+      const parsed = JSON.parse(contents) as Partial<PublicSandboxMarker>;
+      const digest = createHash('sha256').update(token).digest();
+      const expected = typeof parsed.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(parsed.tokenHash)
+        ? Buffer.from(parsed.tokenHash, 'hex') : Buffer.alloc(0);
+      if (parsed.version !== 1 || parsed.data !== canonical || expected.length !== digest.length || !timingSafeEqual(expected, digest)) {
+        throw new Error('capacité de démonstration publique invalide');
+      }
+      // Recheck the claimed path immediately before deleting it. Keeping the
+      // handle open makes a path replacement detectable by inode on POSIX and
+      // by the path/handle identity comparison on Windows.
+      const beforeDelete = await lstat(claim);
+      if (beforeDelete.dev !== st.dev || beforeDelete.ino !== st.ino || !beforeDelete.isFile() || beforeDelete.isSymbolicLink()) {
+        throw new Error('marqueur de démonstration publique remplacé');
+      }
+      // Mint only after the claimed inode is gone. A failed deletion is a hard
+      // failure and the original marker is already unavailable for replay.
+      await unlink(claim);
+      deleted = true;
+      if (process.platform !== 'win32' && (await handle.stat()).nlink !== 0) {
+        throw new Error('marqueur de démonstration publique encore lié');
+      }
+      return publicSandboxCapability();
+    } finally { await handle.close(); }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('marqueur de démonstration publique absent');
+    if (!claimed && (error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('marqueur de démonstration publique absent');
     throw error;
   } finally {
-    await unlink(marker).catch(() => {});
+    if (claimed && !deleted) await unlink(claim).catch(() => {});
   }
 }
 
@@ -220,7 +262,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   delete process.env.DSP_STUDIO_PIN;
   delete process.env.DSP_STUDIO_OPERATOR_PIN;
   const log = (m: string): void => { if (!args.quiet) console.log(`[${new Date().toLocaleTimeString(locale())}] ${tm(m)}`); };
-  const library = new Library(join(args.data, 'library'));
+  const library = new Library(join(args.data, 'library'), { readOnly: args.readOnly });
   await library.init();
   const stateFile = join(args.data, 'bridge.json');
   const hub = new Hub({ library });
@@ -229,15 +271,18 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   // (devices in proxy mode connected when the bridge stopped are connected again below)
   const saved = await loadSaved(stateFile);
   for (const d of saved.devices) hub.add(d.spec, d.label, false, d);
+  if (args.readOnly) for (const d of hub.devices.values()) d.proxy.setSuspended(true);
   // a demo instance only reaches the devices it was given at start (its emulated DSPs)
   const sandbox = args.sandbox ? sandboxOf(saved.devices) : undefined;
   // automatic gain of each device, running even with no screen open
   const levelers = new Levelers(hub, join(args.data, 'leveler.json'), log);
+  levelers.setReadOnly(args.readOnly);
   await levelers.init();
 
   let lastSaved = JSON.stringify(saved.devices);
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   const persistNow = async (): Promise<void> => {
+    if (args.readOnly) return;
     const devices = hub.saved();
     const text = JSON.stringify(devices);
     if (text === lastSaved) return;
@@ -248,6 +293,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     } catch (e) { log(t('impossible d’enregistrer {0} : {1}', stateFile, tm((e as Error).message))); }
   };
   const persist = (): void => {
+    if (args.readOnly) return;
     if (saveTimer) return;
     saveTimer = setTimeout(async () => {
       saveTimer = null;
@@ -269,7 +315,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   args.pin = undefined;
   args.operatorPin = undefined;
   // Persist legacy/malformed/duplicate public IDs only after the listener passed preflight.
-  if (JSON.stringify(hub.saved()) !== lastSaved) await persistNow();
+  if (!args.readOnly && JSON.stringify(hub.saved()) !== lastSaved) await persistNow();
 
   const states = new Map<string, string>();
   hub.on('devices', (list: ReturnType<Hub['list']>) => {
@@ -313,7 +359,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     server.close();
     await hub.close();
     levelers.close();
-    await levelers.flush();
+    if (!args.readOnly) await levelers.flush();
     process.exit(0);
   };
   process.on('SIGINT', () => { void stop(); });

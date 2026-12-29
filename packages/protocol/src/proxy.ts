@@ -120,6 +120,8 @@ export class DeviceProxy {
   private listeners = new Set<(s: ProxyState) => void>();
   private externals = new Set<(c: ExternalChange) => void>();
   private saving: Promise<ProxyReference> | null = null;
+  /** Temporarily disables autonomous scans/saves without changing remembered proxy state. */
+  private suspended = false;
   private readonly host: ProxyHost;
   private readonly label: () => string;
 
@@ -145,7 +147,7 @@ export class DeviceProxy {
       this.host.persist();
       this.emit();
     };
-    s.setWatch(this.on ? PROXY_WATCH_MS : 0);
+    s.setWatch(this.on && !this.suspended ? PROXY_WATCH_MS : 0);
     this.offs.push(
       s.on('snapshot', enforceCapabilities),
       s.on('found', (f) => { void this.onFound(f); }),
@@ -170,6 +172,15 @@ export class DeviceProxy {
   }
 
   get attached(): DeviceSession | null { return this.session; }
+  get isSuspended(): boolean { return this.suspended; }
+
+  /** Used by a server-wide read-only boundary; never persisted as a user setting. */
+  setSuspended(on: boolean): void {
+    if (this.suspended === on) return;
+    this.suspended = on;
+    this.session?.setWatch(this.on && !on ? PROXY_WATCH_MS : 0);
+    this.emit();
+  }
 
   state(): ProxyState {
     const s = this.session;
@@ -183,7 +194,7 @@ export class DeviceProxy {
   set(on: boolean): ProxyState {
     if (on && this.session?.model?.safeEepromRead === false) throw new Error('mode proxy indisponible pour cet appareil en lecture seule');
     this.on = on;
-    this.session?.setWatch(on ? PROXY_WATCH_MS : 0);
+    this.session?.setWatch(on && !this.suspended ? PROXY_WATCH_MS : 0);
     if (on && this.session?.found && !this.reference) void this.onFound(this.session.found);
     this.host.persist();
     this.emit();
@@ -192,7 +203,7 @@ export class DeviceProxy {
 
   private async onFound(f: FoundState): Promise<void> {
     this.emit();
-    if (!this.on || this.reference || this.saving) return;
+    if (this.suspended || !this.on || this.reference || this.saving) return;
     try { await this.keep(f); } catch (e) { console.error(e); }
   }
 
